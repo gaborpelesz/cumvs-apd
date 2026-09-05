@@ -30,6 +30,10 @@ limitations under the License.
 #include "io.h"
 #include "draw.h"
 
+// The vendored phase timer lives next to the library sources; the samples
+// target has no include path into the module, so it is reached by path.
+#include "../modules/cuda_multi_view_stereo/src/bench_timer.h"
+
 static std::string keys =
 "{ @input-directory | <none> | input directory.                                                            }"
 "{ output-directory | output | output directory.                                                           }"
@@ -84,6 +88,7 @@ static void debugCallBack(InputArray _image, InputArray _depths, InputArray _nor
 
 int main(int argc, char* argv[])
 {
+	BENCH_PHASE("run");
 	using namespace cv;
 
 	const CommandLineParser parser(argc, argv, keys);
@@ -138,10 +143,19 @@ int main(int argc, char* argv[])
 	Mat sparsePoints, sparseColors;
 
 	// load input data
-	loadImagesAndCameras(inputDir + "/input_images.json", images, cameras, maxImageSize);
-	loadGlobalPoses(inputDir + "/global_poses.json", rotations, translations);
-	loadViewIdSets(inputDir + "/view_id_sets.json", viewIdSets);
-	sparsePoints = viz::readCloud(inputDir + "/point_cloud_sparse.ply", sparseColors);
+	{
+		BENCH_PHASE("input_load");
+		loadImagesAndCameras(inputDir + "/input_images.json", images, cameras, maxImageSize);
+		loadGlobalPoses(inputDir + "/global_poses.json", rotations, translations);
+	}
+	{
+		BENCH_PHASE("problem_list");
+		loadViewIdSets(inputDir + "/view_id_sets.json", viewIdSets);
+	}
+	{
+		BENCH_PHASE("input_load");
+		sparsePoints = viz::readCloud(inputDir + "/point_cloud_sparse.ply", sparseColors);
+	}
 
 	// run PatchMatch
 	auto mvs = cuda::PatchMatchMVS::create();
@@ -161,7 +175,10 @@ int main(int argc, char* argv[])
 
 	// save dense point cloud
 	makeDirectory(outputDir);
-	viz::writeCloud(outputDir + "/point_cloud_dense.ply", densePoints, denseColors);
+	{
+		BENCH_PHASE("output_write");
+		viz::writeCloud(outputDir + "/point_cloud_dense.ply", densePoints, denseColors);
+	}
 
 	// debug view
 	if (debugView)

@@ -29,6 +29,10 @@ limitations under the License.
 
 #include "cuda_multi_view_stereo_internal.h"
 
+#include <cuda_runtime.h>
+
+#include "bench_timer.h"
+
 #define DEBUG_CALLBACK(I, Z, N, C, TITLE) if (callBack_) callBack_(I, Z, N, C, TITLE);
 
 namespace cv
@@ -509,6 +513,7 @@ public:
 		int referenceIdx, const Mat& viewIndices, const Mat& sparsePoints,
 		std::vector<Mat>& depthMaps, std::vector<Mat>& normalMaps, bool geom, bool randomInit)
 	{
+		BENCH_PHASE("image_pass", "image=%d pass=%s", referenceIdx, geom ? "geometric" : "photometric");
 		const int nviews = viewIndices.checkVector(1);
 
 		// get views
@@ -548,15 +553,21 @@ public:
 		const float maxZ = floatCast(LAMBDA_MAX * Xcs[cvFloor(C_MAX * Xcs.size())][2]);
 
 		std::vector<TextureImage> d_Fs, d_Ds;
-		uploadImages(Fs, d_Fs);
-		uploadHomographyParams(Ks, Rs, ts);
-		if (geom)
-			uploadDepths(Ds, d_Ds);
+		GpuMat d_depths, d_normals, d_costs;
+		{
+			BENCH_PHASE("device_upload");
+			uploadImages(Fs, d_Fs);
+			uploadHomographyParams(Ks, Rs, ts);
+			if (geom)
+				uploadDepths(Ds, d_Ds);
 
-		GpuMat d_depths = createContinuous(image.size(), CV_32F);
-		GpuMat d_normals = createContinuous(image.size(), CV_32FC3);
-		GpuMat d_costs = createContinuous(image.size(), CV_32F);
+			d_depths = createContinuous(image.size(), CV_32F);
+			d_normals = createContinuous(image.size(), CV_32FC3);
+			d_costs = createContinuous(image.size(), CV_32F);
+		}
 
+		BENCH_PHASE_BEGIN(pm_scope, "patchmatch");
+		BENCH_PHASE_BEGIN(pm_init, "patchmatch.init");
 		if (randomInit)
 		{
 			gpu::initializeDepthsAndNormals(d_depths, d_normals, minZ, maxZ);
@@ -576,12 +587,18 @@ public:
 
 		propagation->calcInitialCosts(d_depths, d_normals, d_costs);
 		DEBUG_CALLBACK(image, d_depths, d_normals, d_costs, "Initial depth and costs");
+		// initializeDepthsAndNormals and calcInitialCosts are the only launches in
+		// the campaign that upstream does not follow with a synchronise. Without
+		// MVS_BENCH_SYNC their device time is charged to the first propagate span.
+		BENCH_SYNC();
+		BENCH_PHASE_END(pm_init);
 
 		/////////////////////////////////////////////////////////////////////////////////////////////////////
 		// propagate and refine
 		/////////////////////////////////////////////////////////////////////////////////////////////////////
 		for (int iter = 0; iter < pmIters_; iter++)
 		{
+			BENCH_PHASE("patchmatch.propagate", "iter=%d", iter);
 			propagation->propagateAndRefine(d_depths, d_normals, d_costs, PIXEL_COLOR_BLK);
 			DEBUG_CALLBACK(image, d_depths, d_normals, d_costs, cv::format("Black propagation at iter %d", iter + 1));
 
@@ -591,8 +608,12 @@ public:
 			propagation->next();
 		}
 
-		d_depths.download(depths);
-		d_normals.download(normals);
+		{
+			BENCH_PHASE("patchmatch.readback");
+			d_depths.download(depths);
+			d_normals.download(normals);
+		}
+		BENCH_PHASE_END(pm_scope);
 	}
 
 	void compute(InputArrayOfArrays _images, InputArrayOfArrays _cameras, InputArrayOfArrays _rotations,
@@ -613,10 +634,15 @@ public:
 
 		std::vector<Mat> depths(nimages), normals(nimages), masks(nimages);
 		std::vector<int> levels(nimages, 0);
-		const int maxLevel = multiScale_ ? calcPyramidLevels(images, levels) : 0;
+		int maxLevel;
+		{
+			BENCH_PHASE("scene_scan");
+			maxLevel = multiScale_ ? calcPyramidLevels(images, levels) : 0;
+		}
 
 		for (int s = 0; s <= maxLevel; s++)
 		{
+			BENCH_PHASE("scale", "scale=%d", maxLevel - s);
 			std::vector<Mat> featureImages(nimages);
 			std::vector<Mat> scaledCameras(nimages);
 			std::vector<Mat> scaledImages(nimages);
@@ -627,12 +653,16 @@ public:
 					continue;
 
 				const double scale = (multiScale_ && levels[i] > 0) ? 1. / (1 << levels[i]) : 1;
-				scaledImages[i] = scale < 1 ? scaleImage(images[i], scale) : images[i];
-				scaledCameras[i] = scale < 1 ? scaleCameraParams(cameras[i], scale) : cameras[i];
-				featureTransform(scaledImages[i], featureImages[i]);
+				{
+					BENCH_PHASE("input_load", "image=%d", i);
+					scaledImages[i] = scale < 1 ? scaleImage(images[i], scale) : images[i];
+					scaledCameras[i] = scale < 1 ? scaleCameraParams(cameras[i], scale) : cameras[i];
+					featureTransform(scaledImages[i], featureImages[i]);
+				}
 
 				if (s != 0)
 				{
+					BENCH_PHASE("upsample", "image=%d", i);
 					resize(depths[i], depths[i], scaledImages[i].size(), 0, 0, INTER_NEAREST);
 					resize(normals[i], normals[i], scaledImages[i].size(), 0, 0, INTER_NEAREST);
 				}
@@ -666,15 +696,18 @@ public:
 		std::vector<Vec3f> objectPoints;
 		std::vector<Vec3b> objectColors;
 		std::vector<Vec3f> objectNormals;
-		for (int i = 0; i < nreferences; i++)
 		{
-			const int referenceIdx = viewIdSets[i].at<int>(0);
+			BENCH_PHASE("fusion");
+			for (int i = 0; i < nreferences; i++)
+			{
+				const int referenceIdx = viewIdSets[i].at<int>(0);
 
-			DEBUG_PRINT("[MVS INFO] processing image %3d / %3d, ", i + 1, nreferences);
-			DEBUG_PRINT("reference view: %3d\n", referenceIdx);
+				DEBUG_PRINT("[MVS INFO] processing image %3d / %3d, ", i + 1, nreferences);
+				DEBUG_PRINT("reference view: %3d\n", referenceIdx);
 
-			fuseDepthMaps(images, cameras, rotations, translations, viewIdSets[i],
-				depths, normals, masks, objectPoints, objectColors, objectNormals);
+				fuseDepthMaps(images, cameras, rotations, translations, viewIdSets[i],
+					depths, normals, masks, objectPoints, objectColors, objectNormals);
+			}
 		}
 
 		Mat(objectPoints).reshape(3, 1).copyTo(_objectPoints);
