@@ -1,0 +1,5 @@
+# Only what the build needs enters the context.
+*
+!CMakeLists.txt
+!modules/
+!samples/
