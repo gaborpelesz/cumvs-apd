@@ -30,6 +30,9 @@ enum PatchMatchMethod
 {
 	GIPUMA_FAST, //!< Gipuma, fast settings
 	ACMH,        //!< Adaptive Checkerboard sampling and Multi-Hypothesis joint view selection
+	APD_MVS,     //!< APD-MVS's depth estimation and fusion (Zeng et al., CVPR 2023). Its schedule is
+	             //!< fixed: pmIters, gcIters and multiScale do not apply. All images must have the
+	             //!< same size and every source view must also be a reference view.
 };
 
 /** @brief The class implements PatchMatch-based multi-view stereo.
@@ -61,7 +64,8 @@ public:
 	@param translations Input array of 3D translation vectors.
 	@param viewIdSets Input array of "viewIdSet"s,
 	a viewIdSet consists of [ reference view index, neighbor view index #1, neighbor view index #2, ... ]
-	@param initialObjectPoints Iutput array of sparse 3D points in object coordinates.
+	@param initialObjectPoints Iutput array of sparse 3D points in object coordinates (not used by the
+	depth estimation; the depth range of each image comes from #setDepthRanges).
 	@param objectPoints Output array of densified 3D points in object coordinates.
 	@param objectColors Output array of colors of the same size with objectPoints.
 	@param objectNormals Output array of normals of the same size with objectPoints.
@@ -77,6 +81,15 @@ public:
 	virtual void setGeometricConsistencyIters(int gcIters) = 0;
 	virtual void setMultiScale(bool multiScale) = 0;
 	virtual void setDebugCallBack(DebugCallBack callBack) = 0;
+
+	/** @brief Sets the depth range searched for each image, used as given (no further widening).
+	@param depthRanges N x 2 CV_32F, row i = [min depth, max depth] of image i. Required before #compute.
+	*/
+	virtual void setDepthRanges(InputArray depthRanges) = 0;
+
+	/** @brief Directory for per-pass debug images of methods that write them (APD_MVS); empty disables them.
+	*/
+	virtual void setDebugOutputDirectory(const String& directory) = 0;
 };
 
 } // namespace cuda

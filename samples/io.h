@@ -33,8 +33,15 @@ void loadImagesAndCameras(const String& filenames, std::vector<Mat>& images, std
 void saveGlobalPoses(const String& filename, InputArrayOfArrays Rs, InputArrayOfArrays ts);
 void loadGlobalPoses(const String& filename, std::vector<Mat>& Rs, std::vector<Mat>& ts);
 
+void saveDepthRanges(const String& filename, InputArray depthRanges);
+void loadDepthRanges(const String& filename, Mat& depthRanges);
+
 void saveViewIdSets(const String& filename, InputArrayOfArrays viewIdSets);
 void loadViewIdSets(const String& filename, std::vector<Mat>& viewIdSets);
+
+// Binary little-endian PLY: float x, y, z and uchar red, green, blue per vertex
+// (colors are BGR). The layout APD-MVS's ExportPointCloud writes.
+void writeCloudBinary(const String& filename, InputArray points, InputArray colors);
 
 } // namespace cv
 

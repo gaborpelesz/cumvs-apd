@@ -222,6 +222,32 @@ static void selectNeighborViews(const std::vector<Matx33d>& rotations, const std
 	}
 }
 
+// Per-image depth range [min, max]: the one range a backend searches, used by it as given.
+// From the sparse points the image observes (its images.txt track): elements int(0.01 N) and
+// int(0.99 N) of their depths, x0.45 / x1.5. This is APD-MVS's range: its converter's
+// x0.75 / x1.25 (colmap2mvsnet.py) and its backend's x0.6 / x1.2 (APD.cpp) applied once.
+// An image without points gets [0, 0].
+static void computeDepthRanges(const std::vector<Matx33d>& rotations, const std::vector<Vec3d>& translations,
+	const std::vector<Vec3d>& objectPoints, const std::vector<std::vector<int>>& imageToPointIds, Mat& ranges)
+{
+	const int nimages = static_cast<int>(rotations.size());
+	ranges = Mat::zeros(nimages, 2, CV_32F);
+
+	for (int i = 0; i < nimages; i++)
+	{
+		const Matx33d R = rotations[i].t();       // world-to-camera
+		const Vec3d t = -(R * translations[i]);   // translations[i] is the camera centre
+		std::vector<double> zs;
+		for (const int id : imageToPointIds[i])
+			zs.push_back((R * objectPoints[id] + t)(2));
+		if (zs.empty())
+			continue;
+		std::sort(std::begin(zs), std::end(zs));
+		ranges.at<float>(i, 0) = static_cast<float>(0.45 * zs[static_cast<int>(zs.size() * 0.01)]);
+		ranges.at<float>(i, 1) = static_cast<float>(1.5 * zs[static_cast<int>(zs.size() * 0.99)]);
+	}
+}
+
 } // namespace cv
 
 int main(int argc, char* argv[])
@@ -274,12 +300,19 @@ int main(int argc, char* argv[])
 	selectNeighborViews(rotations, translations, sparsePoints, imageToPointIds,
 		viewIdSets, minNeighbors, maxNeighbors);
 
+	// depth range of each image
+	Mat depthRanges;
+	computeDepthRanges(rotations, translations, sparsePoints, imageToPointIds, depthRanges);
+	for (int i = 0; i < depthRanges.rows; i++)
+		std::cout << "depth range [min, max]          : " << i << " " << depthRanges.row(i) << std::endl;
+
 	// save data
 	makeDirectory(outputDir);
 
 	saveImageInfo(outputDir + "/input_images.json", images, cameras);
 	saveGlobalPoses(outputDir + "/global_poses.json", rotations, translations);
 	saveViewIdSets(outputDir + "/view_id_sets.json", viewIdSets);
+	saveDepthRanges(outputDir + "/depth_ranges.json", depthRanges);
 	viz::writeCloud(outputDir + "/point_cloud_sparse.ply", sparsePoints, sparseColors);
 
 	// debug view

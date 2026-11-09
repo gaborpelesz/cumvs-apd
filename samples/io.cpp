@@ -17,6 +17,8 @@ limitations under the License.
 #include "io.h"
 
 #include <filesystem>
+#include <fstream>
+#include <cstring>
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
@@ -175,6 +177,25 @@ void loadGlobalPoses(const String& filename, std::vector<Mat>& Rs, std::vector<M
 	}
 }
 
+void saveDepthRanges(const String& filename, InputArray _depthRanges)
+{
+	const Mat depthRanges = _depthRanges.getMat();
+	CV_Assert(depthRanges.type() == CV_32F && depthRanges.cols == 2);
+
+	FileStorage fs(filename, FileStorage::WRITE);
+	fs << "num_images" << depthRanges.rows;
+	fs << "depth_ranges" << depthRanges;
+}
+
+void loadDepthRanges(const String& filename, Mat& depthRanges)
+{
+	FileStorage fs(filename, FileStorage::READ);
+	if (!fs.isOpened())
+		CV_Error(Error::StsError, filename + " not found: run app_initialize_ETH3D again (it writes the depth range of each image)");
+	fs["depth_ranges"] >> depthRanges;
+	CV_Assert(depthRanges.type() == CV_32F && depthRanges.cols == 2);
+}
+
 void saveViewIdSets(const String& filename, InputArrayOfArrays _viewIdSets)
 {
 	std::vector<Mat> viewIdSets;
@@ -214,6 +235,43 @@ void loadViewIdSets(const String& filename, std::vector<Mat>& viewIdSets)
 		node["view_id_set"] >> viewIds;
 		viewIdSets.push_back(viewIds);
 	}
+}
+
+void writeCloudBinary(const String& filename, InputArray _points, InputArray _colors)
+{
+	const Mat points = _points.getMat();
+	const Mat colors = _colors.getMat();
+	const int npoints = points.empty() ? 0 : points.checkVector(3, CV_32F);
+	CV_Assert(npoints >= 0 && (npoints == 0 || colors.checkVector(3, CV_8U) == npoints));
+	CV_Assert(npoints == 0 || (points.isContinuous() && colors.isContinuous()));
+
+	std::ofstream out(filename, std::ios::binary);
+	CV_Assert(out.good());
+	out << "ply\n";
+	out << "format binary_little_endian 1.0\n";
+	out << "element vertex " << npoints << "\n";
+	out << "property float x\n";
+	out << "property float y\n";
+	out << "property float z\n";
+	out << "property uchar red\n";
+	out << "property uchar green\n";
+	out << "property uchar blue\n";
+	out << "end_header\n";
+
+	constexpr size_t vertexSize = 3 * sizeof(float) + 3;
+	std::vector<char> buffer(vertexSize * npoints);
+	const Vec3f* ptrPoints = npoints ? points.ptr<Vec3f>() : nullptr;
+	const Vec3b* ptrColors = npoints ? colors.ptr<Vec3b>() : nullptr;
+	for (int i = 0; i < npoints; i++)
+	{
+		char* dst = buffer.data() + vertexSize * i;
+		std::memcpy(dst, ptrPoints[i].val, 3 * sizeof(float));
+		dst[12] = static_cast<char>(ptrColors[i][2]);
+		dst[13] = static_cast<char>(ptrColors[i][1]);
+		dst[14] = static_cast<char>(ptrColors[i][0]);
+	}
+	out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+	CV_Assert(out.good());
 }
 
 } // namespace cv

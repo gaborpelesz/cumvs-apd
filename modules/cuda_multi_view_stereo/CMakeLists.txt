@@ -8,18 +8,21 @@ set(INTERNAL_INCLUDE_DIR ${INTERFACE_INCLUDE_DIR})
 project(${PROJECT_NAME} LANGUAGES CXX CUDA)
 
 # dependent packages
-find_package(OpenCV REQUIRED core cudev)
+find_package(OpenCV REQUIRED core cudev imgproc imgcodecs)
 find_package(OpenMP REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
 # target configuration
-file(GLOB SRCS src/*.cpp src/*.cu src/*.h* ${INTERNAL_INCLUDE_DIR}/*.h*)
+file(GLOB SRCS src/*.cpp src/*.cu src/*.h* src/apd/*.cpp src/apd/*.cu src/apd/*.h ${INTERNAL_INCLUDE_DIR}/*.h*)
 add_library(${PROJECT_NAME})
 target_sources(${PROJECT_NAME} PRIVATE ${SRCS})
-target_include_directories(${PROJECT_NAME} PRIVATE ${INTERNAL_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
+target_include_directories(${PROJECT_NAME} PRIVATE ${INTERNAL_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${OpenCV_INCLUDE_DIRS})
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 target_link_libraries(${PROJECT_NAME} PUBLIC ${OpenCV_LIBS} OpenMP::OpenMP_CXX CUDA::cudart)
 set_target_properties(${PROJECT_NAME} PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${INTERFACE_INCLUDE_DIR})
+
+# APD-MVS's device flags for its kernels (its CMakeLists.txt:11), on src/apd/APD.cu only.
+set_source_files_properties(src/apd/APD.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math;--maxrregcount=128")
 
 target_compile_options(${PROJECT_NAME} PRIVATE
 $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wall -O3>

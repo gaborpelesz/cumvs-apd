@@ -28,6 +28,9 @@ limitations under the License.
 #include "texture_image.h"
 
 #include "cuda_multi_view_stereo_internal.h"
+#include "apd/apd_mvs.h"
+
+#include <stdexcept>
 
 #include <cuda_runtime.h>
 
@@ -44,10 +47,6 @@ namespace cuda
 // Constants
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 static constexpr float EPS = 1e-10f;
-static constexpr double LAMBDA_MIN = 0.75;
-static constexpr double LAMBDA_MAX = 1.25;
-static constexpr double C_MIN = 0.01;
-static constexpr double C_MAX = 0.99;
 static constexpr float DELTA_DEPTH = 1e-5f;
 static constexpr float PI_F = static_cast<float>(CV_PI);
 
@@ -183,34 +182,6 @@ static void convertToGray(const Mat& src, Mat& dst)
 void featureTransform(const Mat& src, Mat& dst)
 {
 	convertToGray(src, dst);
-}
-
-static void projectToCamera(const Mat& _points, const Matx33d& _R, const Vec3d& _t, std::vector<Vec3f>& Xcs)
-{
-	CV_Assert(_points.type() == CV_32FC3 || _points.type() == CV_64FC3);
-
-	const auto R = Matx33f(_R.t());
-	const auto t = Vec3f(-_R.t() * _t);
-
-	Mat points;
-	if (_points.type() == CV_32FC3)
-		points = _points;
-	else
-		_points.convertTo(points, CV_32FC3);
-
-	const int npoints = points.checkVector(3);
-	const Vec3f* ptrPoints = points.ptr<Vec3f>();
-
-	Xcs.clear();
-	Xcs.reserve(npoints);
-
-	for (int i = 0; i < npoints; i++)
-	{
-		const auto Xw = ptrPoints[i];
-		const auto Xc = R * Xw + t;
-		if (Xc(2) > 0)
-			Xcs.push_back(Xc);
-	}
 }
 
 static inline float sqnorm(float x, float y)
@@ -510,7 +481,7 @@ public:
 
 	void estimateDepth(const std::vector<Mat>& images, const std::vector<Mat>& cameras,
 		const std::vector<Mat>& rotations, const std::vector<Mat>& translations, const std::vector<Mat>& features,
-		int referenceIdx, const Mat& viewIndices, const Mat& sparsePoints,
+		int referenceIdx, const Mat& viewIndices, float minZ, float maxZ,
 		std::vector<Mat>& depthMaps, std::vector<Mat>& normalMaps, bool geom, bool randomInit)
 	{
 		BENCH_PHASE("image_pass", "image=%d pass=%s", referenceIdx, geom ? "geometric" : "photometric");
@@ -542,15 +513,6 @@ public:
 		/////////////////////////////////////////////////////////////////////////////////////////////////////
 		// random initialization
 		/////////////////////////////////////////////////////////////////////////////////////////////////////
-
-		// project to camera coordinate
-		std::vector<Vec3f> Xcs;
-		projectToCamera(sparsePoints, Rs[0], ts[0], Xcs);
-
-		// compute depth range
-		std::sort(std::begin(Xcs), std::end(Xcs), [](const Vec3f& lhs, const Vec3f& rhs) { return lhs[2] < rhs[2]; });
-		const float minZ = floatCast(LAMBDA_MIN * Xcs[cvFloor(C_MIN * Xcs.size())][2]);
-		const float maxZ = floatCast(LAMBDA_MAX * Xcs[cvFloor(C_MAX * Xcs.size())][2]);
 
 		std::vector<TextureImage> d_Fs, d_Ds;
 		GpuMat d_depths, d_normals, d_costs;
@@ -616,6 +578,85 @@ public:
 		BENCH_PHASE_END(pm_scope);
 	}
 
+	// APD-MVS's depth estimation and fusion on CUMVS's frontend: images decoded once by the
+	// caller, the frontend's view sets and depth ranges, everything kept in memory.
+	void computeAPD(const std::vector<Mat>& images, const std::vector<Mat>& cameras, const std::vector<Mat>& rotations,
+		const std::vector<Mat>& translations, const std::vector<Mat>& viewIdSets, const Mat& depthRanges,
+		OutputArray _objectPoints, OutputArray _objectColors, OutputArray _objectNormals, OutputArrayOfArrays _depths)
+	{
+		CV_Assert(!_depths.needed() && "APD_MVS does not return depth maps");
+
+		const int nimages = static_cast<int>(images.size());
+		const auto activeViewIndices = getActiveViewIndices(viewIdSets);
+
+		// APD-MVS requires one image size (its CheckImages)
+		const Size imageSize = images[*activeViewIndices.begin()].size();
+		for (const int i : activeViewIndices)
+		{
+			if (images[i].size() != imageSize)
+				CV_Error(Error::StsBadSize, cv::format("APD_MVS needs all images to have the same size: image %d is %dx%d, image %d is %dx%d",
+					i, images[i].cols, images[i].rows, *activeViewIndices.begin(), imageSize.width, imageSize.height));
+		}
+
+		apd::SceneInput input;
+		input.gray_images.resize(nimages);
+		input.color_images.resize(nimages);
+		input.K.resize(nimages);
+		input.R.resize(nimages);
+		input.t.resize(nimages);
+		input.depth_min.assign(nimages, 0.f);
+		input.depth_max.assign(nimages, 0.f);
+
+		{
+			BENCH_PHASE("input_load");
+			for (const int i : activeViewIndices)
+			{
+				input.color_images[i] = images[i];
+				convertToGray(images[i], input.gray_images[i]);
+			}
+		}
+
+		for (const int i : activeViewIndices)
+		{
+			// CUMVS keeps R camera-to-world and t as the camera centre; APD-MVS wants world-to-camera
+			const Matx33d Rcw = Matx33d(rotations[i]);
+			const Vec3d C = Vec3d(translations[i]);
+			input.K[i] = Matx33d(cameras[i]);
+			input.R[i] = Rcw.t();
+			input.t[i] = -(Rcw.t() * C);
+		}
+
+		for (const auto& viewIds : viewIdSets)
+		{
+			const int referenceIdx = viewIds.at<int>(0);
+
+			// the frontend's depth range of the reference, used as given
+			input.depth_min[referenceIdx] = depthRanges.at<float>(referenceIdx, 0);
+			input.depth_max[referenceIdx] = depthRanges.at<float>(referenceIdx, 1);
+
+			std::vector<int> viewSet(viewIds.begin<int>(), viewIds.end<int>());
+			input.view_sets.push_back(viewSet);
+		}
+
+		input.debug_folder = debugDirectory_;
+
+		std::vector<Vec3f> objectPoints;
+		std::vector<Vec3b> objectColors;
+		try
+		{
+			apd::Reconstruct(input, objectPoints, objectColors);
+		}
+		catch (const std::invalid_argument& e)
+		{
+			CV_Error(Error::StsBadArg, e.what());
+		}
+
+		Mat(objectPoints).reshape(3, 1).copyTo(_objectPoints);
+		Mat(objectColors).reshape(3, 1).copyTo(_objectColors);
+		if (_objectNormals.needed())
+			_objectNormals.release();
+	}
+
 	void compute(InputArrayOfArrays _images, InputArrayOfArrays _cameras, InputArrayOfArrays _rotations,
 		InputArrayOfArrays _translations, InputArrayOfArrays _viewIdSets, InputArray _initialObjectPoints,
 		OutputArray _objectPoints, OutputArray _objectColors, OutputArray _objectNormals, OutputArrayOfArrays _depths) override
@@ -627,6 +668,24 @@ public:
 
 		const Mat sparsePoints = _initialObjectPoints.getMat();
 		CV_Assert(sparsePoints.type() == CV_32FC3 || sparsePoints.type() == CV_64FC3);
+
+		// one depth range per image, valid for every reference
+		CV_Assert(depthRanges_.type() == CV_32F && depthRanges_.cols == 2 && depthRanges_.rows == static_cast<int>(images.size())
+			&& "setDepthRanges: one [min, max] row per image is required");
+		for (const auto& viewIds : viewIdSets)
+		{
+			const int referenceIdx = viewIds.at<int>(0);
+			const float minZ = depthRanges_.at<float>(referenceIdx, 0), maxZ = depthRanges_.at<float>(referenceIdx, 1);
+			if (!(minZ > 0 && maxZ > minZ))
+				CV_Error(Error::StsBadArg, cv::format("invalid depth range [%g, %g] of reference view %d", minZ, maxZ, referenceIdx));
+		}
+
+		if (method_ == APD_MVS)
+		{
+			computeAPD(images, cameras, rotations, translations, viewIdSets, depthRanges_,
+				_objectPoints, _objectColors, _objectNormals, _depths);
+			return;
+		}
 
 		const int nimages = static_cast<int>(images.size());
 		const int nreferences = static_cast<int>(viewIdSets.size());
@@ -682,7 +741,8 @@ public:
 					DEBUG_PRINT("reference view: %3d geometric consistency: %d\n", referenceIdx, geom);
 
 					estimateDepth(scaledImages, scaledCameras, rotations, translations, featureImages,
-						referenceIdx, viewIdSets[i], sparsePoints, depths, normals, geom, randomInit);
+						referenceIdx, viewIdSets[i], depthRanges_.at<float>(referenceIdx, 0), depthRanges_.at<float>(referenceIdx, 1),
+						depths, normals, geom, randomInit);
 				}
 			}
 		}
@@ -751,6 +811,16 @@ public:
 		callBack_ = callBack;
 	}
 
+	void setDebugOutputDirectory(const String& directory) override
+	{
+		debugDirectory_ = directory;
+	}
+
+	void setDepthRanges(InputArray depthRanges) override
+	{
+		depthRanges.getMat().copyTo(depthRanges_);
+	}
+
 private:
 
 	PatchMatchMethod method_;
@@ -758,6 +828,8 @@ private:
 	int gcIters_;
 	bool multiScale_;
 	DebugCallBack callBack_;
+	String debugDirectory_;
+	Mat depthRanges_;
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

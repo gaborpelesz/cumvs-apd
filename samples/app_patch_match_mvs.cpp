@@ -17,6 +17,7 @@ limitations under the License.
 #include <iostream>
 #include <fstream>
 #include <map>
+#include <cstring>
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -44,6 +45,7 @@ static std::string keys =
 "{ multi-scale      |      1 | whether to use multi scale.                                                 }"
 "{ normal-level     |      0 | display only every level th normal (0:disable draw).                        }"
 "{ num-threads      |     -1 | number of threads for CPU processing (-1:auto detect).                      }"
+"{ apd              |        | use APD-MVS's depth estimation and fusion (fixed schedule).                 }"
 "{ debug d          |        | enable debug view.                                                          }"
 "{ help  h          |        | print help message.                                                         }";
 
@@ -86,6 +88,23 @@ static void debugCallBack(InputArray _image, InputArray _depths, InputArray _nor
 
 } // namespace cv
 
+// true if the option was given on the command line (CommandLineParser::has is
+// also true for options that only have a default value)
+static bool optionGiven(int argc, char* argv[], const char* name)
+{
+	const size_t len = std::strlen(name);
+	for (int i = 1; i < argc; i++)
+	{
+		const char* arg = argv[i];
+		if (arg[0] != '-')
+			continue;
+		arg += arg[1] == '-' ? 2 : 1;
+		if (std::strncmp(arg, name, len) == 0 && (arg[len] == '\0' || arg[len] == '='))
+			return true;
+	}
+	return false;
+}
+
 int main(int argc, char* argv[])
 {
 	BENCH_PHASE("run");
@@ -109,12 +128,26 @@ int main(int argc, char* argv[])
 	const auto debugView = parser.has("debug");
 	const auto normalLevel = parser.get<int>("normal-level");
 	auto nthreads = parser.get<int>("num-threads");
+	const auto apd = parser.has("apd");
 
 	if (!parser.check())
 	{
 		parser.printErrors();
 		parser.printMessage();
 		std::exit(EXIT_FAILURE);
+	}
+
+	if (apd)
+	{
+		// APD-MVS's schedule is fixed
+		for (const char* option : { "method", "pm-iterations", "gc-iterations", "multi-scale" })
+		{
+			if (optionGiven(argc, argv, option))
+			{
+				std::cerr << "error: --" << option << " cannot be used with --apd" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+		}
 	}
 
 	if (nthreads < 0)
@@ -125,11 +158,19 @@ int main(int argc, char* argv[])
 	std::cout << "==================== configulations ====================" << std::endl;
 	std::cout << "input directory                  : " << inputDir << std::endl;
 	std::cout << "output directory                 : " << outputDir << std::endl;
-	std::cout << "PatchMatch method                : " << methodStr[method] << std::endl;
-	std::cout << "PatchMatch iterations            : " << pmIters << std::endl;
-	std::cout << "maximum image size               : " << maxImageSize << std::endl;
-	std::cout << "geometric consistency iterations : " << gcIters << std::endl;
-	std::cout << "multi scale                      : " << (multiScale ? "Yes" : "No") << std::endl;
+	if (apd)
+	{
+		std::cout << "PatchMatch method                : APD_MVS (fixed schedule)" << std::endl;
+		std::cout << "maximum image size               : " << maxImageSize << std::endl;
+	}
+	else
+	{
+		std::cout << "PatchMatch method                : " << methodStr[method] << std::endl;
+		std::cout << "PatchMatch iterations            : " << pmIters << std::endl;
+		std::cout << "maximum image size               : " << maxImageSize << std::endl;
+		std::cout << "geometric consistency iterations : " << gcIters << std::endl;
+		std::cout << "multi scale                      : " << (multiScale ? "Yes" : "No") << std::endl;
+	}
 	std::cout << "debug view                       : " << (debugView ? "Yes" : "No") << std::endl;
 	std::cout << "normal level                     : " << normalLevel << std::endl;
 	std::cout << "number of threads                : " << nthreads << std::endl;
@@ -140,7 +181,7 @@ int main(int argc, char* argv[])
 
 	// load input data
 	std::vector<Mat> images, cameras, rotations, translations, viewIdSets;
-	Mat sparsePoints, sparseColors;
+	Mat sparsePoints, sparseColors, depthRanges;
 
 	// load input data
 	{
@@ -151,6 +192,7 @@ int main(int argc, char* argv[])
 	{
 		BENCH_PHASE("problem_list");
 		loadViewIdSets(inputDir + "/view_id_sets.json", viewIdSets);
+		loadDepthRanges(inputDir + "/depth_ranges.json", depthRanges);
 	}
 	{
 		BENCH_PHASE("input_load");
@@ -159,16 +201,36 @@ int main(int argc, char* argv[])
 
 	// run PatchMatch
 	auto mvs = cuda::PatchMatchMVS::create();
-	mvs->setPatchMatchMethod(static_cast<cv::cuda::PatchMatchMethod>(method));
-	mvs->setPatchMatchIters(pmIters);
-	mvs->setGeometricConsistencyIters(gcIters);
-	mvs->setMultiScale(multiScale);
-	if (debugView)
-		mvs->setDebugCallBack(debugCallBack);
+	mvs->setDepthRanges(depthRanges);
+	if (apd)
+	{
+		mvs->setPatchMatchMethod(cuda::APD_MVS);
+		if (debugView)
+			mvs->setDebugOutputDirectory(outputDir + "/apd_debug");
+	}
+	else
+	{
+		mvs->setPatchMatchMethod(static_cast<cv::cuda::PatchMatchMethod>(method));
+		mvs->setPatchMatchIters(pmIters);
+		mvs->setGeometricConsistencyIters(gcIters);
+		mvs->setMultiScale(multiScale);
+		if (debugView)
+			mvs->setDebugCallBack(debugCallBack);
+	}
 
 	Mat densePoints, denseColors, denseNormals;
-	mvs->compute(images, cameras, rotations, translations, viewIdSets, sparsePoints,
-		densePoints, denseColors, denseNormals);
+	try
+	{
+		mvs->compute(images, cameras, rotations, translations, viewIdSets, sparsePoints,
+			densePoints, denseColors, denseNormals);
+	}
+	catch (const cv::Exception& e)
+	{
+		if (!apd)
+			throw;
+		std::cerr << "error: " << e.err << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
 
 	std::cout << "number of initial points : " << sparsePoints.size() << std::endl;
 	std::cout << "number of dense points   : " << densePoints.size() << std::endl;
@@ -177,7 +239,10 @@ int main(int argc, char* argv[])
 	makeDirectory(outputDir);
 	{
 		BENCH_PHASE("output_write");
-		viz::writeCloud(outputDir + "/point_cloud_dense.ply", densePoints, denseColors);
+		if (apd)
+			writeCloudBinary(outputDir + "/point_cloud_dense.ply", densePoints, denseColors);
+		else
+			viz::writeCloud(outputDir + "/point_cloud_dense.ply", densePoints, denseColors);
 	}
 
 	// debug view
