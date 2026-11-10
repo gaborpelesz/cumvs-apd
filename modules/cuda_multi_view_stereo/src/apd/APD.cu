@@ -2417,17 +2417,29 @@ void APD::RunPatchMatch() {
 
 	{
 		BENCH_PHASE("patchmatch.init");
-		InitRandomStates << <grid_size_full, block_size_full >> >(helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "InitRandomStates");
+			InitRandomStates << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 
-		FindNearestStrongPoint << <grid_size_full, block_size_full >> >(helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "FindNearestStrongPoint");
+			FindNearestStrongPoint << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 
-		GenNeighbours << <grid_size_full, block_size_full >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "GenNeighbours");
+			GenNeighbours << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 
-		NeigbourUpdate << <grid_size_full, block_size_full >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "NeigbourUpdate");
+			NeigbourUpdate << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 	
 		if (problem.show_medium_result) { // write neighbour for visualization
 	#ifdef DEBUG_NEIGHBOUR
@@ -2448,50 +2460,83 @@ void APD::RunPatchMatch() {
 	#endif // DEBUG_NEIGHBOUR
 		}
 		std::cout << "Generate neighbours done\n";
-		RandomInitialization << <grid_size_full, block_size_full >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "RandomInitialization");
+			RandomInitialization << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 	}
 
 	for (int i = 0; i < params_host.max_iterations; ++i) {
 		{
 			BENCH_PHASE("patchmatch.propagate", "iter=%d part=strong", i);
-			BlackPixelUpdateStrong << <grid_size_half, block_size_half >> > (i, helper_cuda);
-			CUDA_SAFE_CALL(cudaDeviceSynchronize());
-			RedPixelUpdateStrong << <grid_size_half, block_size_half >> > (i, helper_cuda);
-			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			{
+				BENCH_NVTX_RANGE("k %s iter=%d", "BlackPixelUpdateStrong", i);
+				BlackPixelUpdateStrong << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			}
+			{
+				BENCH_NVTX_RANGE("k %s iter=%d", "RedPixelUpdateStrong", i);
+				RedPixelUpdateStrong << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			}
 		}
 		std::cout << "Iteration " << i << " strong done\n";
 		{
 			BENCH_PHASE("prior_build", "iter=%d", i);
-			RANSACToGetFitPlane << <grid_size_full, block_size_full >> > (helper_cuda);
-			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			{
+				BENCH_NVTX_RANGE("k %s iter=%d", "RANSACToGetFitPlane", i);
+				RANSACToGetFitPlane << <grid_size_full, block_size_full >> > (helper_cuda);
+				CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			}
 		}
 		std::cout << "Compute normal done\n";
 		{
 			BENCH_PHASE("patchmatch.propagate", "iter=%d part=weak", i);
-			BlackPixelUpdateWeak << <grid_size_half, block_size_half >> > (i, helper_cuda);
-			CUDA_SAFE_CALL(cudaDeviceSynchronize());
-			RedPixelUpdateWeak << <grid_size_half, block_size_half >> > (i, helper_cuda);
-			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			{
+				BENCH_NVTX_RANGE("k %s iter=%d", "BlackPixelUpdateWeak", i);
+				BlackPixelUpdateWeak << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			}
+			{
+				BENCH_NVTX_RANGE("k %s iter=%d", "RedPixelUpdateWeak", i);
+				RedPixelUpdateWeak << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				CUDA_SAFE_CALL(cudaDeviceSynchronize());
+			}
 		}
 		std::cout << "Iteration " << i << " -weak- done\n";
 	}
 	
 	{
 		BENCH_PHASE("patchmatch.finalize");
-		GetDepthandNormal << <grid_size_full, block_size_full >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "GetDepthandNormal");
+			GetDepthandNormal << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 
-		BlackPixelFilterStrong << <grid_size_half, block_size_half >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
-		RedPixelFilterStrong << <grid_size_half, block_size_half >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "BlackPixelFilterStrong");
+			BlackPixelFilterStrong << <grid_size_half, block_size_half >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
+		{
+			BENCH_NVTX_RANGE("k %s", "RedPixelFilterStrong");
+			RedPixelFilterStrong << <grid_size_half, block_size_half >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 
-		DepthToWeak << <grid_size_full, block_size_full >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "DepthToWeak");
+			DepthToWeak << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 
-		LocalRefine << <grid_size_full, block_size_full >> > (helper_cuda);
-		CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		{
+			BENCH_NVTX_RANGE("k %s", "LocalRefine");
+			LocalRefine << <grid_size_full, block_size_full >> > (helper_cuda);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
 	#ifdef DEBUG_COST_LINE
 		{
 			// export for test
