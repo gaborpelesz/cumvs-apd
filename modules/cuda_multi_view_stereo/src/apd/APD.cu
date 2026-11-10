@@ -1785,7 +1785,10 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  	const Camera camera = helper->cameras_cuda[0];
  	const unsigned offset = neighbours_map[center] * NEIGHBOUR_NUM;
  	const float4 *plane_hypotheses = helper->plane_hypotheses_cuda;
- 	curandState *rand_state = &(helper->rand_states_cuda[center]);
+ 	// Register copy of the curand state (written back at every exit): same draws, no per-call global traffic.
+ 	curandState *rand_state_global = &(helper->rand_states_cuda[center]);
+ 	curandState rand_state_local = *rand_state_global;
+ 	curandState *rand_state = &rand_state_local;
  	short2 *neighbours = &(helper->neighbours_cuda[offset]);
  	uchar *weak_reliable = &(helper->weak_reliable_cuda[center]);
  	// init for invalid points
@@ -1887,6 +1890,7 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  	}
 
  	if (strong_point_size <= 3) {
+ 		*rand_state_global = rand_state_local;
  		*weak_reliable = 0;
  		return;
  	}
@@ -1978,6 +1982,7 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  		}
  	}
  	if (!has_valid_plane) {
+ 		*rand_state_global = rand_state_local;
  		*weak_reliable = 0;
  		return;
  	}
@@ -1999,6 +2004,7 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  	for (int i = 1; i < NEIGHBOUR_NUM; ++i) {
  		neighbours[i] = strong_points_valid[i - 1];
  	}
+ 	*rand_state_global = rand_state_local;
  	*weak_reliable = 1;
  }
 
