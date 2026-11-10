@@ -797,8 +797,12 @@ __device__ float ComputeGeomConsistencyCost(
 	return min(max_cost, center_cost);
 }
 
+// use_fixed_seed == 0 is APD-MVS's behaviour (seed = clock64() of each thread);
+// otherwise every thread of the pass uses the host-given seed (APD_SEED).
 __global__ void InitRandomStates(
-	DataPassHelper *helper
+	DataPassHelper *helper,
+	const unsigned long long fixed_seed,
+	const int use_fixed_seed
 ) {
 	const int width = helper->width;
 	const int height = helper->height;
@@ -809,7 +813,8 @@ __global__ void InitRandomStates(
 		return;
 	}
 	const int center = p.y * width + p.x;
-	curand_init(clock64(), p.y, p.x, &rand_states[center]);
+	const unsigned long long seed = use_fixed_seed ? fixed_seed : (unsigned long long)clock64();
+	curand_init(seed, p.y, p.x, &rand_states[center]);
 }
 
 __global__ void RandomInitialization(
@@ -2392,6 +2397,25 @@ __global__ void RANSACToGetFitPlane(DataPassHelper *helper) {
 	}
 }
 
+// Fixed seed switch (experiment branch): APD_SEED=<uint64> replaces the per-thread
+// clock64() seed of InitRandomStates by a hash of (APD_SEED, scale, reference image
+// id, pass index), the same for every thread of the pass. Unset: clock64() as before.
+static bool FixedSeedRequested(unsigned long long *base)
+{
+	static const char *const value = getenv("APD_SEED");
+	static const unsigned long long parsed = (value && *value) ? strtoull(value, nullptr, 0) : 0ULL;
+	*base = parsed;
+	return value && *value;
+}
+
+static unsigned long long SplitMix64(unsigned long long x)
+{
+	x += 0x9E3779B97F4A7C15ULL;
+	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+	return x ^ (x >> 31);
+}
+
 void APD::RunPatchMatch() {
 
 	int BLOCK_W = 32;
@@ -2418,8 +2442,18 @@ void APD::RunPatchMatch() {
 	{
 		BENCH_PHASE("patchmatch.init");
 		{
+			unsigned long long seed_base = 0;
+			const int use_fixed_seed = FixedSeedRequested(&seed_base) ? 1 : 0;
+			unsigned long long seed = 0;
+			if (use_fixed_seed) {
+				seed = SplitMix64(seed_base);
+				seed = SplitMix64(seed ^ (unsigned long long)problem.scale_size);
+				seed = SplitMix64(seed ^ (unsigned long long)problem.ref_image_id);
+				seed = SplitMix64(seed ^ (unsigned long long)problem.iteration);
+				std::cout << "APD_SEED " << seed_base << ": pass seed " << seed << "\n";
+			}
 			BENCH_NVTX_RANGE("k %s", "InitRandomStates");
-			InitRandomStates << <grid_size_full, block_size_full >> > (helper_cuda);
+			InitRandomStates << <grid_size_full, block_size_full >> > (helper_cuda, seed, use_fixed_seed);
 			CUDA_SAFE_CALL(cudaDeviceSynchronize());
 		}
 
