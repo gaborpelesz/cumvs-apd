@@ -401,6 +401,93 @@ __device__ float4 TransformNormal2RefCam(const Camera camera, float4 plane_hypot
 	return transformed_normal;
 }
 
+// NCC window sums (weight 1) with the window size known at compile time, so the loops
+// unroll and the texture fetches of a window can be in flight together. Same arithmetic,
+// same summation order as the runtime loop below.
+template <int RADIUS, int INCREMENT>
+__device__ __forceinline__ void NccWindowSumsFixed(
+	const cudaTextureObject_t ref_image, const cudaTextureObject_t src_image, const float *H, const int2 c,
+	float &sum_ref, float &sum_ref_ref, float &sum_src, float &sum_src_src, float &sum_ref_src, float &bilateral_weight_sum
+) {
+#pragma unroll
+	for (int i = -RADIUS; i <= RADIUS; i += INCREMENT) {
+		float sum_ref_row = 0.0f;
+		float sum_src_row = 0.0f;
+		float sum_ref_ref_row = 0.0f;
+		float sum_src_src_row = 0.0f;
+		float sum_ref_src_row = 0.0f;
+		float bilateral_weight_sum_row = 0.0f;
+		#pragma unroll
+		for (int j = -RADIUS; j <= RADIUS; j += INCREMENT) {
+			const int2 ref_pt = make_int2(c.x + i, c.y + j);
+			const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
+			float2 src_pt = ComputeCorrespondingPoint(H, ref_pt);
+			const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+			float weight = 1.0f;
+			sum_ref_row += weight * ref_pix;
+			sum_ref_ref_row += weight * ref_pix * ref_pix;
+			sum_src_row += weight * src_pix;
+			sum_src_src_row += weight * src_pix * src_pix;
+			sum_ref_src_row += weight * ref_pix * src_pix;
+			bilateral_weight_sum_row += weight;
+		}
+		sum_ref += sum_ref_row;
+		sum_ref_ref += sum_ref_ref_row;
+		sum_src += sum_src_row;
+		sum_src_src += sum_src_src_row;
+		sum_ref_src += sum_ref_src_row;
+		bilateral_weight_sum += bilateral_weight_sum_row;
+	}
+}
+
+__device__ __forceinline__ void NccWindowSumsRuntime(
+	const int RADIUS, const int INCREMENT,
+	const cudaTextureObject_t ref_image, const cudaTextureObject_t src_image, const float *H, const int2 c,
+	float &sum_ref, float &sum_ref_ref, float &sum_src, float &sum_src_src, float &sum_ref_src, float &bilateral_weight_sum
+) {
+	for (int i = -RADIUS; i <= RADIUS; i += INCREMENT) {
+		float sum_ref_row = 0.0f;
+		float sum_src_row = 0.0f;
+		float sum_ref_ref_row = 0.0f;
+		float sum_src_src_row = 0.0f;
+		float sum_ref_src_row = 0.0f;
+		float bilateral_weight_sum_row = 0.0f;
+		for (int j = -RADIUS; j <= RADIUS; j += INCREMENT) {
+			const int2 ref_pt = make_int2(c.x + i, c.y + j);
+			const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
+			float2 src_pt = ComputeCorrespondingPoint(H, ref_pt);
+			const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+			float weight = 1.0f;
+			sum_ref_row += weight * ref_pix;
+			sum_ref_ref_row += weight * ref_pix * ref_pix;
+			sum_src_row += weight * src_pix;
+			sum_src_src_row += weight * src_pix * src_pix;
+			sum_ref_src_row += weight * ref_pix * src_pix;
+			bilateral_weight_sum_row += weight;
+		}
+		sum_ref += sum_ref_row;
+		sum_ref_ref += sum_ref_ref_row;
+		sum_src += sum_src_row;
+		sum_src_src += sum_src_src_row;
+		sum_ref_src += sum_ref_src_row;
+		bilateral_weight_sum += bilateral_weight_sum_row;
+	}
+}
+
+__device__ __forceinline__ void NccWindowSums(
+	const int radius, const int increment,
+	const cudaTextureObject_t ref_image, const cudaTextureObject_t src_image, const float *H, const int2 c,
+	float &sum_ref, float &sum_ref_ref, float &sum_src, float &sum_src_src, float &sum_ref_src, float &bilateral_weight_sum
+) {
+	if (radius == 5 && increment == 2) {
+		NccWindowSumsFixed<5, 2>(ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+	} else if (radius == 5 && increment == 5) {
+		NccWindowSumsFixed<5, 5>(ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+	} else {
+		NccWindowSumsRuntime(radius, increment, ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+	}
+}
+
 __device__ short2 GetNeighbourPoint(const int2 p, const int index, const DataPassHelper *helper) {
 	const unsigned offset = helper->neighbours_map_cuda[p.x + p.y * helper->width] * NEIGHBOUR_NUM;
 	short2 neighbour_pt = helper->neighbours_cuda[offset + index];
@@ -468,33 +555,7 @@ __device__ float ComputeBilateralNCCNew(
 			const float ref_center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
 			int radius = (k == 0 ? params->strong_radius : params->weak_radius);
 			int increment = (k == 0 ? params->strong_increment : params->weak_increment);
-			for (int i = -radius; i <= radius; i += increment) {
-				float sum_ref_row = 0.0f;
-				float sum_src_row = 0.0f;
-				float sum_ref_ref_row = 0.0f;
-				float sum_src_src_row = 0.0f;
-				float sum_ref_src_row = 0.0f;
-				float bilateral_weight_sum_row = 0.0f;
-				for (int j = -radius; j <= radius; j += increment) {
-					const int2 ref_pt = make_int2(neighbour_pt.x + i, neighbour_pt.y + j);
-					const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
-					float2 src_pt = ComputeCorrespondingPoint(H, ref_pt);
-					const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
-					float weight = 1.0f;
-					sum_ref_row += weight * ref_pix;
-					sum_ref_ref_row += weight * ref_pix * ref_pix;
-					sum_src_row += weight * src_pix;
-					sum_src_src_row += weight * src_pix * src_pix;
-					sum_ref_src_row += weight * ref_pix * src_pix;
-					bilateral_weight_sum_row += weight;
-				}
-				sum_ref += sum_ref_row;
-				sum_ref_ref += sum_ref_ref_row;
-				sum_src += sum_src_row;
-				sum_src_src += sum_src_src_row;
-				sum_ref_src += sum_ref_src_row;
-				bilateral_weight_sum += bilateral_weight_sum_row;
-			}
+			NccWindowSums(radius, increment, ref_image, src_image, H, make_int2(neighbour_pt.x, neighbour_pt.y), sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 			const float inv_bilateral_weight_sum = 1.0f / bilateral_weight_sum;
 			sum_ref *= inv_bilateral_weight_sum;
 			sum_ref_ref *= inv_bilateral_weight_sum;
@@ -568,37 +629,7 @@ __device__ float ComputeBilateralNCCOld(
 		float bilateral_weight_sum = 0.0f;
 		const float ref_center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
 
-		for (int i = -radius; i <= radius; i += increment) {
-			float sum_ref_row = 0.0f;
-			float sum_src_row = 0.0f;
-			float sum_ref_ref_row = 0.0f;
-			float sum_src_src_row = 0.0f;
-			float sum_ref_src_row = 0.0f;
-			float bilateral_weight_sum_row = 0.0f;
-
-			for (int j = -radius; j <= radius; j += increment) {
-				const int2 ref_pt = make_int2(p.x + i, p.y + j);
-				const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
-				float2 src_pt = ComputeCorrespondingPoint(H, ref_pt);
-				const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
-
-				float weight = 1.0f;
-
-				sum_ref_row += weight * ref_pix;
-				sum_ref_ref_row += weight * ref_pix * ref_pix;
-				sum_src_row += weight * src_pix;
-				sum_src_src_row += weight * src_pix * src_pix;
-				sum_ref_src_row += weight * ref_pix * src_pix;
-				bilateral_weight_sum_row += weight;
-			}
-
-			sum_ref += sum_ref_row;
-			sum_ref_ref += sum_ref_ref_row;
-			sum_src += sum_src_row;
-			sum_src_src += sum_src_src_row;
-			sum_ref_src += sum_ref_src_row;
-			bilateral_weight_sum += bilateral_weight_sum_row;
-		}
+		NccWindowSums(radius, increment, ref_image, src_image, H, p, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 		const float inv_bilateral_weight_sum = 1.0f / bilateral_weight_sum;
 		sum_ref *= inv_bilateral_weight_sum;
 		sum_ref_ref *= inv_bilateral_weight_sum;
