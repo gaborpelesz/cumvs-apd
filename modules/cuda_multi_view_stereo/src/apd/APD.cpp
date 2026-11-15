@@ -405,7 +405,7 @@ APD::~APD() {
 
 }
 
-void APD::InuputInitialization() {
+void APD::InputInitialization() {
 	images.clear();
 	cameras.clear();
 	// =================================================

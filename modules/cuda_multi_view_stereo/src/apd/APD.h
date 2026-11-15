@@ -78,7 +78,7 @@ public:
 	APD(const Problem &problem);
 	~APD();
 
-	void InuputInitialization();
+	void InputInitialization();
 	void CudaSpaceInitialization();
 	void SetDataPassHelperInCuda();
 	void RunPatchMatch();

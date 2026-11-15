@@ -103,7 +103,7 @@ void ProcessProblem(const Problem &problem) {
 	APD APD(problem);
 	{
 		BENCH_PHASE("input_load");
-		APD.InuputInitialization();
+		APD.InputInitialization();
 	}
 	{
 		BENCH_PHASE("device_upload");
