@@ -498,6 +498,7 @@ __device__ float ComputeBilateralNCCNew(
 	const int2 p,
 	const int src_idx,
 	const float4 plane_hypothesis,
+	const short2 *anchors,
 	const DataPassHelper *helper
 ) {
 	const cudaTextureObject_t ref_image = helper->texture_objects_cuda[0].images[0];
@@ -528,7 +529,7 @@ __device__ float ComputeBilateralNCCNew(
 		float strong_cost = 0.0f;
 		int strong_count = 0;
 		for (int k = 0; k < NEIGHBOUR_NUM; ++k) {
-			const short2 neighbour_pt = GetNeighbourPoint(p, k, helper);
+			const short2 neighbour_pt = anchors[k];
 			if (neighbour_pt.x == -1 || neighbour_pt.y == -1) {
 				continue;
 			}
@@ -738,10 +739,11 @@ __device__ void ComputeMultiViewCostVectorNew(
 	const int2 p, 
 	float4 plane_hypothesis,
 	float *cost_vector,
+	const short2 *anchors,
 	DataPassHelper *helper
 ) {
 	for (int i = 1; i < helper->params->num_images; ++i) {
-		cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, helper);
+		cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, anchors, helper);
 	}
 }
 
@@ -764,11 +766,12 @@ __device__ void ComputeMultiViewCostVectorNewSelected(
 	float4 plane_hypothesis,
 	float *cost_vector,
 	const unsigned int selected_views,
+	const short2 *anchors,
 	DataPassHelper *helper
 ) {
 	for (int i = 1; i < helper->params->num_images; ++i) {
 		if (isSet(selected_views, i - 1)) {
-			cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, helper);
+			cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, anchors, helper);
 		}
 	}
 }
@@ -1019,6 +1022,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 	const uchar *view_weights,
 	const float weight_norm,
 	const unsigned int selected_views,
+	const short2 *anchors,
 	const int2 p,
 	DataPassHelper *helper
 
@@ -1036,7 +1040,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 			return;
 		}
 		float cost_vector[32] = { 2.0f };
-		ComputeMultiViewCostVectorNewSelected(p, fit_plane_hypothesis, cost_vector, selected_views, helper);
+		ComputeMultiViewCostVectorNewSelected(p, fit_plane_hypothesis, cost_vector, selected_views, anchors, helper);
 		float temp_cost = 0.0f;
 		for (int j = 0; j < params->num_images - 1; ++j) {
 			if (view_weights[j] > 0) {
@@ -1077,7 +1081,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 			float cost_vector[32] = { 2.0f };
 			float4 temp_plane_hypothesis = normals[i];
 			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
-			ComputeMultiViewCostVectorNewSelected(p, temp_plane_hypothesis, cost_vector, selected_views, helper);
+			ComputeMultiViewCostVectorNewSelected(p, temp_plane_hypothesis, cost_vector, selected_views, anchors, helper);
 
 			float temp_cost = 0.0f;
 			for (int j = 0; j < params->num_images - 1; ++j) {
@@ -1474,8 +1478,17 @@ __device__ void CheckerboardPropagationWeak(
 	int positions[8] = { 0 };
 	float4 new_plane_hypothesis[8];
 
+	// the pixel's 9 anchors (centre + 8 strong points), read once instead of in every NCC call
+	short2 anchors[NEIGHBOUR_NUM];
+	{
+		const unsigned anchor_offset = helper->neighbours_map_cuda[center] * NEIGHBOUR_NUM;
+		for (int k = 0; k < NEIGHBOUR_NUM; ++k) {
+			anchors[k] = helper->neighbours_cuda[anchor_offset + k];
+		}
+	}
+
 	for (int i = 0; i < 8; ++i) {
-		const auto neighbour_pt = GetNeighbourPoint(p, i + 1, helper);
+		const auto neighbour_pt = anchors[i + 1];
 		if (neighbour_pt.x == -1 || neighbour_pt.y == -1 || helper->weak_info_cuda[neighbour_pt.x + neighbour_pt.y * width] != STRONG) {
 			flag[i] = false;
 			continue;
@@ -1483,7 +1496,7 @@ __device__ void CheckerboardPropagationWeak(
 		positions[i] = neighbour_pt.x + neighbour_pt.y * width;
 		flag[i] = true;
 		num_valid_pixels++;
-		ComputeMultiViewCostVectorNew(p, plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width], cost_array[i], helper);
+		ComputeMultiViewCostVectorNew(p, plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width], cost_array[i], anchors, helper);
 		new_plane_hypothesis[i] = plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width];
 	}
 	
@@ -1494,7 +1507,7 @@ __device__ void CheckerboardPropagationWeak(
 	}
 	float view_selection_priors[32] = { 0.0f };
 	for (int i = 0; i < 8; ++i) {
-		const auto neighbour_pt = GetNeighbourPoint(p, i + 1, helper);
+		const auto neighbour_pt = anchors[i + 1];
 		if (neighbour_pt.x == -1 || neighbour_pt.y == -1) {
 			continue;
 		}
@@ -1583,7 +1596,7 @@ __device__ void CheckerboardPropagationWeak(
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
 	float cost_vector_now[32] = { 2.0f };
-	ComputeMultiViewCostVectorNewSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
+	ComputeMultiViewCostVectorNewSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, anchors, helper);
 	float cost_now = 0.0f;
 
 	for (int i = 0; i < num_images - 1; ++i) {
@@ -1611,7 +1624,7 @@ __device__ void CheckerboardPropagationWeak(
 			selected_views[center] = temp_selected_views;
 		}
 	}
-	PlaneHypothesisRefinementWeak(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, p, helper);
+	PlaneHypothesisRefinementWeak(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, anchors, p, helper);
 
 	if (params->state == REFINE_INIT) {
 		if (cost_now < costs[center] - 0.1) {
