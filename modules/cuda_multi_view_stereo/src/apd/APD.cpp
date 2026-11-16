@@ -373,7 +373,7 @@ APD::APD(const Problem &problem) {
 
 APD::~APD() {
 	APD_REGION("pass.free");
-	delete[] plane_hypotheses_host;
+	// plane_hypotheses_host points into Scene::work_planes, which outlives the pass
 	// free images
 	{
 		for (int i = 0; i < num_images; ++i) {
@@ -522,11 +522,11 @@ void APD::InputInitialization() {
 	// read depth form geom consistency
 	if (params_host.geom_consistency) {
 		depths.clear();
-		cv::Mat ref_depth = problem.scene->depths[problem.ref_image_id].clone();
-		depths.push_back(ref_depth);
+		// read only (uploaded, never written), so the scene's matrices are shared, not cloned;
+		// RescaleMatToTargetSize gives the header a new matrix and leaves the scene's untouched
+		depths.push_back(problem.scene->depths[problem.ref_image_id]);
 		for (const auto &src_idx : problem.src_image_ids) {
-			cv::Mat src_depth = problem.scene->depths[src_idx].clone();
-			depths.push_back(src_depth);
+			depths.push_back(problem.scene->depths[src_idx]);
 		}
 		for (auto &depth : depths) {
 			if (depth.cols != width || depth.rows != height) {
@@ -553,15 +553,21 @@ void APD::InputInitialization() {
 			std::cout << "Scale done\n";
 		}
 		
-		neighbours_map_host = cv::Mat::zeros(weak_info_host.size(), CV_32SC1);
+		// reused buffer: every pixel is written, 0 where the map was zero-initialized before
+		problem.scene->work_neighbours_map.create(weak_info_host.size(), CV_32SC1);
+		neighbours_map_host = problem.scene->work_neighbours_map;
 		weak_count = 0;
 		for (int r = 0; r < weak_info_host.rows; ++r) {
+			const uchar *weak_row = weak_info_host.ptr<uchar>(r);
+			int *map_row = neighbours_map_host.ptr<int>(r);
 			for (int c = 0; c < weak_info_host.cols; ++c) {
-				int val = weak_info_host.at<uchar>(r, c);
 				// point is weak
-				if (val == WEAK) {
-					neighbours_map_host.at<int>(r, c) = weak_count;
+				if (weak_row[c] == WEAK) {
+					map_row[c] = weak_count;
 					weak_count++;
+				}
+				else {
+					map_row[c] = 0;
 				}
 			}
 		}
@@ -579,12 +585,18 @@ void APD::InputInitialization() {
 	APD_REGION_END(region_weak);
 	// =================================================
 	APD_REGION_BEGIN(region_planes, "in.planes");
-	plane_hypotheses_host = new float4[cameras[0].height * cameras[0].width];
-	selected_views_host = cv::Mat::zeros(height, width, CV_32SC1);
-	if (params_host.state != FIRST_INIT) {
+	// reused buffer; FIRST_INIT uploads it unfilled, as before (RandomInitialization writes
+	// every plane before reading it in that state)
+	problem.scene->work_planes.create(cameras[0].height, cameras[0].width, CV_32FC4);
+	plane_hypotheses_host = problem.scene->work_planes.ptr<float4>(0);
+	if (params_host.state == FIRST_INIT) {
+		selected_views_host = cv::Mat::zeros(height, width, CV_32SC1);
+	}
+	else {
 		// input plane hypotheses from existed result
-		cv::Mat depth = problem.scene->depths[problem.ref_image_id].clone();
-		cv::Mat normal = problem.scene->normals[problem.ref_image_id].clone();
+		// read only, so shared, not cloned (see in.geom_depths)
+		cv::Mat depth = problem.scene->depths[problem.ref_image_id];
+		cv::Mat normal = problem.scene->normals[problem.ref_image_id];
 		if (depth.cols != width || depth.rows != height || normal.cols != width || normal.rows != height) {
 			std::cerr << "Depth and Normal doesn't match the images' size!\n";
 			APD_REGION_BEGIN(region_upsample_depth_normal, "in.upsample.depth_normal");
@@ -593,13 +605,16 @@ void APD::InputInitialization() {
 			APD_REGION_END(region_upsample_depth_normal);
 		}
 		APD_REGION_BEGIN(region_plane_fill, "in.plane_fill");
-		for (int col = 0; col < width; ++col) {
-			for (int row = 0; row < height; ++row) {
-				int center = row * width + col;
-				plane_hypotheses_host[center].w = depth.at<float>(row, col);
-				plane_hypotheses_host[center].x = normal.at<cv::Vec3f>(row, col)[0];
-				plane_hypotheses_host[center].y = normal.at<cv::Vec3f>(row, col)[1];
-				plane_hypotheses_host[center].z = normal.at<cv::Vec3f>(row, col)[2];
+		// row by row, in memory order (the same values, each written once)
+		for (int row = 0; row < height; ++row) {
+			const float *depth_row = depth.ptr<float>(row);
+			const cv::Vec3f *normal_row = normal.ptr<cv::Vec3f>(row);
+			float4 *plane_row = plane_hypotheses_host + row * width;
+			for (int col = 0; col < width; ++col) {
+				plane_row[col].w = depth_row[col];
+				plane_row[col].x = normal_row[col][0];
+				plane_row[col].y = normal_row[col][1];
+				plane_row[col].z = normal_row[col][2];
 			}
 		}
 		APD_REGION_END(region_plane_fill);

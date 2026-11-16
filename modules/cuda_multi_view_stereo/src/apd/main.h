@@ -108,6 +108,11 @@ struct Scene {
 	std::vector<cv::Mat> images_float;    // CV_32FC1, images[i] converted
 	int images_scaled_size = 0;           // the scale_size images_scaled belongs to
 	std::vector<cv::Mat> images_scaled;   // CV_32FC1, images_float[i] resized
+	// Host buffers that never leave a pass, kept so that a pass reuses the previous
+	// pass's memory instead of mapping (and zero-filling) fresh pages. Reallocated
+	// only when the size changes.
+	cv::Mat work_planes;                  // CV_32FC4, APD::plane_hypotheses_host
+	cv::Mat work_neighbours_map;          // CV_32SC1, APD::neighbours_map_host
 	// Results.
 	std::vector<cv::Mat> depths;          // CV_32FC1
 	std::vector<cv::Mat> normals;         // CV_32FC3
