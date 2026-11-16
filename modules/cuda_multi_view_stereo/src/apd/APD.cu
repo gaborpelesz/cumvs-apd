@@ -958,6 +958,21 @@ __global__ void RandomInitialization(
 	}
 }
 
+// Rows of cost_array whose neighbour gave no hypothesis get the values the former
+// `float cost_array[8][32] = { 2.0f }` initializer left in them (2 at [0][0], 0 elsewhere);
+// only the num_views columns that are read are written. Rows with a hypothesis are filled by
+// the cost-vector call.
+__device__ __forceinline__ void FillCostRowsWithoutHypothesis(float cost_array[8][32], const bool flag[8], const int num_views)
+{
+	for (int i = 0; i < 8; ++i) {
+		if (!flag[i]) {
+			for (int j = 0; j < num_views; ++j) {
+				cost_array[i][j] = (i == 0 && j == 0) ? 2.0f : 0.0f;
+			}
+		}
+	}
+}
+
 __device__ void PlaneHypothesisRefinementStrong(
 	float4 *plane_hypothesis,
 	float *depth,
@@ -992,7 +1007,7 @@ __device__ void PlaneHypothesisRefinementStrong(
 	float4 normals[num_planes] = { *plane_hypothesis, plane_hypothesis_rand, plane_hypothesis_rand, plane_hypothesis_perturbed, *plane_hypothesis };
 
 	for (int i = 0; i < num_planes; ++i) {
-		float cost_vector[32] = { 2.0f };
+		float cost_vector[32];  // entries of views with weight 0 are neither written nor read
 		float4 temp_plane_hypothesis = normals[i];
 		temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
 		ComputeMultiViewCostVectorOldSelected(p, temp_plane_hypothesis, cost_vector, selected_views, helper);
@@ -1039,7 +1054,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 		if (fit_plane_hypothesis.x == 0 && fit_plane_hypothesis.y == 0 && fit_plane_hypothesis.z == 0) {
 			return;
 		}
-		float cost_vector[32] = { 2.0f };
+		float cost_vector[32];  // entries of views with weight 0 are neither written nor read
 		ComputeMultiViewCostVectorNewSelected(p, fit_plane_hypothesis, cost_vector, selected_views, anchors, helper);
 		float temp_cost = 0.0f;
 		for (int j = 0; j < params->num_images - 1; ++j) {
@@ -1078,7 +1093,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 		float4 normals[num_planes] = { *plane_hypothesis, plane_hypothesis_rand, plane_hypothesis_rand, plane_hypothesis_perturbed, *plane_hypothesis };
 
 		for (int i = 0; i < num_planes; ++i) {
-			float cost_vector[32] = { 2.0f };
+			float cost_vector[32];  // entries of views with weight 0 are neither written nor read
 			float4 temp_plane_hypothesis = normals[i];
 			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
 			ComputeMultiViewCostVectorNewSelected(p, temp_plane_hypothesis, cost_vector, selected_views, anchors, helper);
@@ -1128,7 +1143,7 @@ __device__ void CheckerboardPropagationStrong(
 	const int center = p.y * width + p.x;
 
 	// Adaptive Checkerboard Sampling
-	float cost_array[8][32] = { 2.0f };
+	float cost_array[8][32];
 	bool flag[8] = { false };
 	int num_valid_pixels = 0;
 
@@ -1326,6 +1341,7 @@ __device__ void CheckerboardPropagationStrong(
 	}
 
 	const int positions[8] = {up_near, up_far, down_near, down_far, left_near, left_far, right_near, right_far};
+	FillCostRowsWithoutHypothesis(cost_array, flag, num_images - 1);
 
 	// Multi-hypothesis Joint View Selection
 	uchar *view_weights = &(helper->view_weight_cuda[center * MAX_IMAGES]);
@@ -1411,7 +1427,7 @@ __device__ void CheckerboardPropagationStrong(
 
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
-	float cost_vector_now[32] = { 2.0f };
+	float cost_vector_now[32];  // entries of views with weight 0 are neither written nor read
 	ComputeMultiViewCostVectorOldSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
 	float cost_now = 0.0f;
 
@@ -1471,7 +1487,7 @@ __device__ void CheckerboardPropagationWeak(
 	const int center = p.y * width + p.x;
 
 	// Adaptive Checkerboard Sampling
-	float cost_array[8][32] = { 2.0f };
+	float cost_array[8][32];
 	bool flag[8] = { false };
 	int num_valid_pixels = 0;
 
@@ -1499,6 +1515,7 @@ __device__ void CheckerboardPropagationWeak(
 		ComputeMultiViewCostVectorNew(p, plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width], cost_array[i], anchors, helper);
 		new_plane_hypothesis[i] = plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width];
 	}
+	FillCostRowsWithoutHypothesis(cost_array, flag, num_images - 1);
 	
 	// Multi-hypothesis Joint View Selection
 	uchar *view_weights = &(helper->view_weight_cuda[center * MAX_IMAGES]);
@@ -1595,7 +1612,7 @@ __device__ void CheckerboardPropagationWeak(
 
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
-	float cost_vector_now[32] = { 2.0f };
+	float cost_vector_now[32];  // entries of views with weight 0 are neither written nor read
 	ComputeMultiViewCostVectorNewSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, anchors, helper);
 	float cost_now = 0.0f;
 
