@@ -1825,8 +1825,27 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  						break;
  					}
  					for (int radius_iter = 0; radius_iter < 4; ++radius_iter) {
- 						int rand_x_shift = (curand(rand_state) % 2 == 0 ? 1 : -1) * curand(rand_state) % shift_range;
- 						int rand_y_shift = (curand(rand_state) % 2 == 0 ? 1 : -1) * curand(rand_state) % shift_range;
+ 						// shift_range == 1 (rotate_time 4): every shift is x % 1 == 0, so the four
+ 						// tries of a radius probe the same pixel. Try 0 was rejected if we get here:
+ 						// consume the 12 draws of tries 1-3 and skip them.
+ 						if (shift_range == 1 && radius_iter == 1) {
+ 							for (int skipped_draw = 0; skipped_draw < 12; ++skipped_draw) {
+ 								curand(rand_state);
+ 							}
+ 							break;
+ 						}
+ 						int rand_x_shift = 0;
+ 						int rand_y_shift = 0;
+ 						if (shift_range == 1) { // the same four draws, without the dead arithmetic
+ 							curand(rand_state);
+ 							curand(rand_state);
+ 							curand(rand_state);
+ 							curand(rand_state);
+ 						}
+ 						else {
+ 							rand_x_shift = (curand(rand_state) % 2 == 0 ? 1 : -1) * curand(rand_state) % shift_range;
+ 							rand_y_shift = (curand(rand_state) % 2 == 0 ? 1 : -1) * curand(rand_state) % shift_range;
+ 						}
  						float2 direction = make_float2(origin_direction.x * 20 + rand_x_shift, origin_direction.y * 20 + rand_y_shift);
  						NormalizeVec2(&direction);
  						short2 neighbour_pt = make_short2(point.x + direction.x * radius, point.y + direction.y * radius);
