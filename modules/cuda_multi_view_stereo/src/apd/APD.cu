@@ -798,12 +798,50 @@ __device__ float ComputeGeomConsistencyCost(
 	return min(max_cost, center_cost);
 }
 
+// curand_init(seed, y, x) sets the XORWOW state from the seed, then skips ahead y
+// subsequences and x elements. Both skips are linear maps of the state vector v over GF(2)
+// that depend only on y or only on x. They are tabulated once, per row y and per column x,
+// as 160 x 160 bit matrices in curand's own layout (bit i of v selects 5 words to XOR), so
+// each thread applies two matrix-vector products instead of walking curand's precalc
+// matrices digit by digit. The result is bit for bit curand_init's.
+static constexpr int kSkipaheadMatrixWords = 5 * 32 * 5;
+
+__global__ void BuildSkipaheadTables(unsigned int *row_matrices, const int rows, unsigned int *column_matrices, const int columns)
+{
+	const int t = blockIdx.x * blockDim.x + threadIdx.x;
+	if (t >= (rows + columns) * 160) {
+		return;
+	}
+	const int index = t / 160;
+	const int bit = t % 160;
+	curandState state;
+	state.d = 0;
+	for (int k = 0; k < 5; ++k) {
+		state.v[k] = 0;
+	}
+	state.v[bit / 32] = 1u << (bit % 32);
+	unsigned int *out;
+	if (index < rows) {
+		skipahead_sequence((unsigned long long)index, &state);
+		out = row_matrices + (size_t)index * kSkipaheadMatrixWords + bit * 5;
+	}
+	else {
+		skipahead((unsigned long long)(index - rows), &state);
+		out = column_matrices + (size_t)(index - rows) * kSkipaheadMatrixWords + bit * 5;
+	}
+	for (int k = 0; k < 5; ++k) {
+		out[k] = state.v[k];
+	}
+}
+
 // use_fixed_seed == 0 is APD-MVS's behaviour (seed = clock64() of each thread);
 // otherwise every thread of the pass uses the host-given seed (APD_SEED).
 __global__ void InitRandomStates(
 	DataPassHelper *helper,
 	const unsigned long long fixed_seed,
-	const int use_fixed_seed
+	const int use_fixed_seed,
+	unsigned int *row_matrices,
+	unsigned int *column_matrices
 ) {
 	const int width = helper->width;
 	const int height = helper->height;
@@ -815,7 +853,13 @@ __global__ void InitRandomStates(
 	}
 	const int center = p.y * width + p.x;
 	const unsigned long long seed = use_fixed_seed ? fixed_seed : (unsigned long long)clock64();
-	curand_init(seed, p.y, p.x, &rand_states[center]);
+	// = curand_init(seed, p.y, p.x, &rand_states[center])
+	curandState state;
+	curand_init(seed, 0, 0, &state); // seed mixing only: zero skips change nothing
+	__curand_matvec_inplace<5>(state.v, row_matrices + (size_t)p.y * kSkipaheadMatrixWords);
+	__curand_matvec_inplace<5>(state.v, column_matrices + (size_t)p.x * kSkipaheadMatrixWords);
+	state.d += 362437 * (unsigned int)p.x;
+	rand_states[center] = state;
 }
 
 __global__ void RandomInitialization(
@@ -2522,6 +2566,32 @@ static unsigned long long SplitMix64(unsigned long long x)
 	return x ^ (x >> 31);
 }
 
+// Skip-ahead matrices of InitRandomStates, per row and per column. They depend only on the
+// row or column index, so one table serves every pass and scale; it grows with the image.
+// Kept for the life of the process (33 MB at 6220 x 4141).
+static unsigned int *skipahead_row_matrices = nullptr;
+static unsigned int *skipahead_column_matrices = nullptr;
+static int skipahead_rows = 0;
+static int skipahead_columns = 0;
+
+static void EnsureSkipaheadTables(const int width, const int height)
+{
+	if (height <= skipahead_rows && width <= skipahead_columns) {
+		return;
+	}
+	const int rows = MAX(height, skipahead_rows);
+	const int columns = MAX(width, skipahead_columns);
+	cudaFree(skipahead_row_matrices);
+	cudaFree(skipahead_column_matrices);
+	CUDA_SAFE_CALL(cudaMalloc((void**)&skipahead_row_matrices, sizeof(unsigned int) * kSkipaheadMatrixWords * rows));
+	CUDA_SAFE_CALL(cudaMalloc((void**)&skipahead_column_matrices, sizeof(unsigned int) * kSkipaheadMatrixWords * columns));
+	const int threads = (rows + columns) * 160;
+	BuildSkipaheadTables << <(threads + 255) / 256, 256 >> > (skipahead_row_matrices, rows, skipahead_column_matrices, columns);
+	CUDA_SAFE_CALL(cudaDeviceSynchronize());
+	skipahead_rows = rows;
+	skipahead_columns = columns;
+}
+
 void APD::RunPatchMatch() {
 
 	int BLOCK_W = 32;
@@ -2558,8 +2628,12 @@ void APD::RunPatchMatch() {
 				seed = SplitMix64(seed ^ (unsigned long long)problem.iteration);
 				std::cout << "APD_SEED " << seed_base << ": pass seed " << seed << "\n";
 			}
+			{
+				BENCH_NVTX_RANGE("k %s", "BuildSkipaheadTables");
+				EnsureSkipaheadTables(width, height);
+			}
 			BENCH_NVTX_RANGE("k %s", "InitRandomStates");
-			InitRandomStates << <grid_size_full, block_size_full >> > (helper_cuda, seed, use_fixed_seed);
+			InitRandomStates << <grid_size_full, block_size_full >> > (helper_cuda, seed, use_fixed_seed, skipahead_row_matrices, skipahead_column_matrices);
 			CUDA_SAFE_CALL(cudaDeviceSynchronize());
 		}
 
