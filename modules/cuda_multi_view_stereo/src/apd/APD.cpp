@@ -402,6 +402,7 @@ APD::~APD() {
 	cudaFree(weak_reliable_cuda);
 	cudaFree(view_weight_cuda);
 	cudaFree(weak_nearest_strong);
+	cudaFree(column_nearest_strong);
 #ifdef DEBUG_COST_LINE
 	cudaFree(weak_ncc_cost_cuda);
 #endif // DEBUG_COST_LINE
@@ -752,6 +753,7 @@ void APD::CudaSpaceInitialization() {
 	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&weak_reliable_cuda), length * sizeof(uchar)); }
 	// malloc memory for nearest strong points
 	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&weak_nearest_strong), length * sizeof(short2)); }
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&column_nearest_strong), length * sizeof(signed char)); }
 	// move neighbour map to gpu
 	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&neigbours_map_cuda), length * sizeof(int)); }
 	{ APD_REGION("up.copy"); cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice); }
@@ -789,6 +791,7 @@ void APD::SetDataPassHelperInCuda() {
 	helper_host.weak_reliable_cuda = weak_reliable_cuda;
 	helper_host.view_weight_cuda = view_weight_cuda;
 	helper_host.weak_nearest_strong = weak_nearest_strong;
+	helper_host.column_nearest_strong = column_nearest_strong;
 #ifdef DEBUG_COST_LINE
 	helper_host.weak_ncc_cost_cuda = weak_ncc_cost_cuda;
 #endif // DEBUG_COST_LINE

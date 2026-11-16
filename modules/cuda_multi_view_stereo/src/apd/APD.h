@@ -67,6 +67,7 @@ struct DataPassHelper {
 	uchar* weak_reliable_cuda;
 	uchar *view_weight_cuda;
 	short2 *weak_nearest_strong;
+	signed char *column_nearest_strong;
 #ifdef DEBUG_COST_LINE
 	float *weak_ncc_cost_cuda;
 #endif // DEBUG_COST_LINE
@@ -122,6 +123,8 @@ private:
 	uchar *weak_info_cuda;
 	uchar *weak_reliable_cuda;
 	short2 *weak_nearest_strong;
+	// row offset of the nearest reliable pixel in the same column (FindNearestStrongPoint pass 1)
+	signed char *column_nearest_strong;
 	// =========================
 	// neighbour host and cuda
 	short2 *neighbours_cuda;

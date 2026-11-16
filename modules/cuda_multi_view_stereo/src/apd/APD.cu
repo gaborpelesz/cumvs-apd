@@ -2271,6 +2271,40 @@ __global__ void LocalRefine(DataPassHelper *helper) {
 	}
 }
 
+// Nearest reliable pixel in a 201 x 201 window, as two passes over the same window.
+// APD-MVS scans the window x-outer/y-inner and keeps the first pixel with the strictly
+// smallest sqrtf(x*x + y*y). sqrtf is strictly increasing on the integers 0..20000, so
+// that is the smallest d2 = x*x + y*y, ties to the smaller x, then the smaller y.
+// Pass 1 (every pixel): the row offset dy, |dy| <= radius and inside the image, of the
+// nearest reliable pixel in the pixel's own column; on equal |dy| the smaller row wins.
+// 127 = none.
+__global__ void FindNearestStrongPointColumn(DataPassHelper *helper) {
+	const int2 point = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
+	const int width = helper->width;
+	const int height = helper->height;
+	if (point.x >= width || point.y >= height) {
+		return;
+	}
+	const uchar *weak_info = helper->weak_info_cuda;
+	const int radius = 100; // ETH 100
+	signed char best = 127;
+	for (int k = 0; k <= radius; ++k) {
+		const int up = point.y - k;
+		if (up >= 0 && weak_info[point.x + up * width] == STRONG) {
+			best = -k;
+			break;
+		}
+		const int down = point.y + k;
+		if (down < height && weak_info[point.x + down * width] == STRONG) {
+			best = k;
+			break;
+		}
+	}
+	helper->column_nearest_strong[point.x + point.y * width] = best;
+}
+
+// Pass 2 (unreliable pixels): combine the 201 columns of the window, x ascending, keeping
+// the strictly smallest d2. Same entry as the window scan.
 __global__ void FindNearestStrongPoint(DataPassHelper *helper) {
 	const int2 point = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 	const int width = helper->width;
@@ -2287,25 +2321,30 @@ __global__ void FindNearestStrongPoint(DataPassHelper *helper) {
 		return;
 	}
 
+	const signed char *column_nearest = helper->column_nearest_strong + point.y * width;
 	const int radius = 100; // ETH 100
-	float min_dist = 255.0f;
+	int min_dist2 = 2 * radius * radius + 1;
+	int best_x = -1;
+	int best_y = -1;
 	for (int x = -radius; x <= radius; ++x) {
-		for (int y = -radius; y <= radius; ++y) {
-			const int2 neighbour_pt = make_int2(point.x + x, point.y + y);
-			if (neighbour_pt.x < 0 || neighbour_pt.y < 0 || neighbour_pt.x >= width || neighbour_pt.y >= height) {
-				continue;
-			}
-			const int neighbour_center = neighbour_pt.x + neighbour_pt.y * width;
-			if (weak_info[neighbour_center] == STRONG) {
-				float dist = x * x + y * y;
-				dist = sqrtf(dist);
-				if (dist < min_dist) {
-					min_dist = dist;
-					weak_nearest_strong[center].x = neighbour_pt.x;
-					weak_nearest_strong[center].y = neighbour_pt.y;
-				}
-			}
+		const int neighbour_x = point.x + x;
+		if (neighbour_x < 0 || neighbour_x >= width) {
+			continue;
 		}
+		const int y = column_nearest[neighbour_x];
+		if (y == 127) {
+			continue;
+		}
+		const int dist2 = x * x + y * y;
+		if (dist2 < min_dist2) {
+			min_dist2 = dist2;
+			best_x = neighbour_x;
+			best_y = point.y + y;
+		}
+	}
+	if (best_x >= 0) {
+		weak_nearest_strong[center].x = best_x;
+		weak_nearest_strong[center].y = best_y;
 	}
 }
 
@@ -2480,6 +2519,12 @@ void APD::RunPatchMatch() {
 			}
 			BENCH_NVTX_RANGE("k %s", "InitRandomStates");
 			InitRandomStates << <grid_size_full, block_size_full >> > (helper_cuda, seed, use_fixed_seed);
+			CUDA_SAFE_CALL(cudaDeviceSynchronize());
+		}
+
+		{
+			BENCH_NVTX_RANGE("k %s", "FindNearestStrongPointColumn");
+			FindNearestStrongPointColumn << <grid_size_full, block_size_full >> > (helper_cuda);
 			CUDA_SAFE_CALL(cudaDeviceSynchronize());
 		}
 
