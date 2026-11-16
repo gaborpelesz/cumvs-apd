@@ -750,7 +750,7 @@ void RescaleMatToTargetSize(const cv::Mat &src, cv::Mat &dst, const cv::Size2i &
 
 	int type = src.type();
 	cv::Mat src_clone = src.clone();
-	dst = cv::Mat(target_size.height, target_size.width, type);
+	dst = cv::Mat::zeros(target_size.height, target_size.width, type);
 
 	for (int r = 0; r < target_size.height; ++r) {
 		for (int c = 0; c < target_size.width; ++c) {
