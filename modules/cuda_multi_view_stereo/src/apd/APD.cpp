@@ -858,19 +858,27 @@ void RescaleMatToTargetSize(const cv::Mat &src, cv::Mat &dst, const cv::Size2i &
 	const float scale_x = target_size.width / static_cast<float>(src.cols);
 	const float scale_y = target_size.height / static_cast<float>(src.rows);
 
-	int type = src.type();
-	cv::Mat src_clone = src.clone();
-	dst = cv::Mat::zeros(target_size.height, target_size.width, type);
+	// src may be the same matrix as dst: this header keeps the source data alive after dst
+	// is given new memory, so no copy of it is needed
+	const cv::Mat source = src;
+	// not zero-filled: the clamp below writes every destination pixel
+	cv::Mat out(target_size.height, target_size.width, src.type());
 
-	for (int r = 0; r < target_size.height; ++r) {
-		for (int c = 0; c < target_size.width; ++c) {
+	// output rows are independent, so they are split over OpenCV's thread pool
+	cv::parallel_for_(cv::Range(0, target_size.height), [&](const cv::Range &rows) {
+		for (int r = rows.start; r < rows.end; ++r) {
 			// rows follow the height ratio (scale_y), columns the width ratio (scale_x); the last
 			// source row/column is clamped so that every destination pixel is written
-			const int o_r = std::min(static_cast<int>(r / scale_y), src_clone.rows - 1);
-			const int o_c = std::min(static_cast<int>(c / scale_x), src_clone.cols - 1);
-			dst.at<TYPE>(r, c) = src_clone.at<TYPE>(o_r, o_c);
+			const int o_r = std::min(static_cast<int>(r / scale_y), source.rows - 1);
+			const TYPE *source_row = source.ptr<TYPE>(o_r);
+			TYPE *out_row = out.ptr<TYPE>(r);
+			for (int c = 0; c < target_size.width; ++c) {
+				const int o_c = std::min(static_cast<int>(c / scale_x), source.cols - 1);
+				out_row[c] = source_row[o_c];
+			}
 		}
-	}
+	});
+	dst = out;
 }
 
 float3 Get3DPointonWorld(const int x, const int y, const float depth, const Camera camera)
