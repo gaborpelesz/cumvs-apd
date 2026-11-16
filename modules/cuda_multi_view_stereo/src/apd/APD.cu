@@ -756,6 +756,37 @@ __device__ void ComputeMultiViewCostVectorOld(
 	}
 }
 
+// Cost vectors for the calls whose costs are only used with a view weight > 0: views whose
+// bit in selected_views is clear are skipped and keep the caller's initial (finite) value,
+// which the callers multiply by a zero weight or never read.
+__device__ void ComputeMultiViewCostVectorNewSelected(
+	const int2 p,
+	float4 plane_hypothesis,
+	float *cost_vector,
+	const unsigned int selected_views,
+	DataPassHelper *helper
+) {
+	for (int i = 1; i < helper->params->num_images; ++i) {
+		if (isSet(selected_views, i - 1)) {
+			cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, helper);
+		}
+	}
+}
+
+__device__ void ComputeMultiViewCostVectorOldSelected(
+	const int2 p,
+	float4 plane_hypothesis,
+	float *cost_vector,
+	const unsigned int selected_views,
+	DataPassHelper *helper
+) {
+	for (int i = 1; i < helper->params->num_images; ++i) {
+		if (isSet(selected_views, i - 1)) {
+			cost_vector[i - 1] = ComputeBilateralNCCOld(p, i, plane_hypothesis, helper);
+		}
+	}
+}
+
 __device__ float3 Get3DPointonWorld_cu(const float x, const float y, const float depth, const Camera camera)
 {
 	float3 pointX;
@@ -931,6 +962,7 @@ __device__ void PlaneHypothesisRefinementStrong(
 	curandState *rand_state,
 	const uchar *view_weights,
 	const float weight_norm,
+	const unsigned int selected_views,
 	const int2 p,
 	DataPassHelper *helper
 
@@ -960,7 +992,7 @@ __device__ void PlaneHypothesisRefinementStrong(
 		float cost_vector[32] = { 2.0f };
 		float4 temp_plane_hypothesis = normals[i];
 		temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
-		ComputeMultiViewCostVectorOld(p, temp_plane_hypothesis, cost_vector, helper);
+		ComputeMultiViewCostVectorOldSelected(p, temp_plane_hypothesis, cost_vector, selected_views, helper);
 
 		float temp_cost = 0.0f;
 		for (int j = 0; j < params->num_images - 1; ++j) {
@@ -986,6 +1018,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 	curandState *rand_state,
 	const uchar *view_weights,
 	const float weight_norm,
+	const unsigned int selected_views,
 	const int2 p,
 	DataPassHelper *helper
 
@@ -1003,7 +1036,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 			return;
 		}
 		float cost_vector[32] = { 2.0f };
-		ComputeMultiViewCostVectorNew(p, fit_plane_hypothesis, cost_vector, helper);
+		ComputeMultiViewCostVectorNewSelected(p, fit_plane_hypothesis, cost_vector, selected_views, helper);
 		float temp_cost = 0.0f;
 		for (int j = 0; j < params->num_images - 1; ++j) {
 			if (view_weights[j] > 0) {
@@ -1044,7 +1077,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 			float cost_vector[32] = { 2.0f };
 			float4 temp_plane_hypothesis = normals[i];
 			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
-			ComputeMultiViewCostVectorNew(p, temp_plane_hypothesis, cost_vector, helper);
+			ComputeMultiViewCostVectorNewSelected(p, temp_plane_hypothesis, cost_vector, selected_views, helper);
 
 			float temp_cost = 0.0f;
 			for (int j = 0; j < params->num_images - 1; ++j) {
@@ -1375,11 +1408,13 @@ __device__ void CheckerboardPropagationStrong(
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
 	float cost_vector_now[32] = { 2.0f };
-	ComputeMultiViewCostVectorOld(p, plane_hypotheses[center], cost_vector_now, helper);
+	ComputeMultiViewCostVectorOldSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
 	float cost_now = 0.0f;
 
 	for (int i = 0; i < num_images - 1; ++i) {
-		cost_now += view_weights[i] * cost_vector_now[i];
+		if (isSet(temp_selected_views, i)) {
+			cost_now += view_weights[i] * cost_vector_now[i];
+		}
 	}
 	cost_now /= weight_norm;
 	costs[center] = cost_now;
@@ -1396,7 +1431,7 @@ __device__ void CheckerboardPropagationStrong(
 			selected_views[center] = temp_selected_views;
 		}
 	}
-	PlaneHypothesisRefinementStrong(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, p, helper);
+	PlaneHypothesisRefinementStrong(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, p, helper);
 
 	if (params->state == REFINE_INIT) {
 		if (cost_now < costs[center] - 0.1) {
@@ -1548,10 +1583,13 @@ __device__ void CheckerboardPropagationWeak(
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
 	float cost_vector_now[32] = { 2.0f };
-	ComputeMultiViewCostVectorNew(p, plane_hypotheses[center], cost_vector_now, helper);
+	ComputeMultiViewCostVectorNewSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
 	float cost_now = 0.0f;
 
 	for (int i = 0; i < num_images - 1; ++i) {
+		if (!isSet(temp_selected_views, i)) {
+			continue;
+		}
 		if (params->geom_consistency) {
 			cost_now += view_weights[i] * (cost_vector_now[i] + params->geom_factor * ComputeGeomConsistencyCost(p, i + 1, plane_hypotheses[center], helper));
 		}
@@ -1573,7 +1611,7 @@ __device__ void CheckerboardPropagationWeak(
 			selected_views[center] = temp_selected_views;
 		}
 	}
-	PlaneHypothesisRefinementWeak(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, p, helper);
+	PlaneHypothesisRefinementWeak(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, p, helper);
 
 	if (params->state == REFINE_INIT) {
 		if (cost_now < costs[center] - 0.1) {
@@ -1588,9 +1626,11 @@ __device__ void CheckerboardPropagationWeak(
 
 	{// update cost with old method
 		cost_now = 0.0f;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[center], cost_vector_now, helper);
+		ComputeMultiViewCostVectorOldSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
 		for (int i = 0; i < num_images - 1; ++i) {
-			cost_now += view_weights[i] * cost_vector_now[i];
+			if (isSet(temp_selected_views, i)) {
+				cost_now += view_weights[i] * cost_vector_now[i];
+			}
 		}
 		cost_now /= weight_norm;
 		costs[center] = cost_now;
