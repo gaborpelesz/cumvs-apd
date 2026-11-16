@@ -10,6 +10,11 @@
 
 namespace apd {
 
+// The pass's cameras in constant memory (as CUMVS keeps its camera data): the propagation and
+// NCC code reads them through the constant cache instead of global loads. Same values as
+// helper->cameras_cuda; filled at the start of RunPatchMatch (passes run one at a time).
+__constant__ Camera c_cameras[MAX_IMAGES];
+
 __device__  void sort_small(float *d, const int n)
 {
 	int j;
@@ -502,9 +507,9 @@ __device__ float ComputeBilateralNCCNew(
 	const DataPassHelper *helper
 ) {
 	const cudaTextureObject_t ref_image = helper->texture_objects_cuda[0].images[0];
-	const Camera ref_camera = helper->cameras_cuda[0];
+	const Camera ref_camera = c_cameras[0];
 	const cudaTextureObject_t src_image = helper->texture_objects_cuda[0].images[src_idx];
-	const Camera src_camera = helper->cameras_cuda[src_idx];
+	const Camera src_camera = c_cameras[src_idx];
 	const PatchMatchParams *params = helper->params;
 	const uchar *weak_info = helper->weak_info_cuda;
 	const int width = helper->width;
@@ -606,9 +611,9 @@ __device__ float ComputeBilateralNCCOld(
 	const DataPassHelper *helper
 ) {
 	const cudaTextureObject_t ref_image = helper->texture_objects_cuda[0].images[0];
-	const Camera ref_camera = helper->cameras_cuda[0];
+	const Camera ref_camera = c_cameras[0];
 	const cudaTextureObject_t src_image = helper->texture_objects_cuda[0].images[src_idx];
-	const Camera src_camera = helper->cameras_cuda[src_idx];
+	const Camera src_camera = c_cameras[src_idx];
 
 	const float cost_max = 2.0f;
 
@@ -830,8 +835,8 @@ __device__ float ComputeGeomConsistencyCost(
 	const float4 plane_hypothesis,
 	DataPassHelper *helper
 ) {
-	const Camera ref_camera = helper->cameras_cuda[0];
-	const Camera src_camera = helper->cameras_cuda[src_idx];
+	const Camera ref_camera = c_cameras[0];
+	const Camera src_camera = c_cameras[src_idx];
 	const cudaTextureObject_t depth_image = helper->texture_depths_cuda[0].images[src_idx];
 
 	const float max_cost = 3.0f;
@@ -987,7 +992,7 @@ __device__ void PlaneHypothesisRefinementStrong(
 ) {
 	float depth_perturbation = 0.02f;
 	float normal_perturbation = 0.02f;
-	const Camera *cameras = helper->cameras_cuda;
+	const Camera *cameras = c_cameras;
 	const PatchMatchParams *params = helper->params;
 	float depth_min = params->depth_min;
 	float depth_max = params->depth_max;
@@ -1044,7 +1049,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 ) {
 	float depth_perturbation = 0.02f;
 	float normal_perturbation = 0.02f;
-	const Camera *cameras = helper->cameras_cuda;
+	const Camera *cameras = c_cameras;
 	const PatchMatchParams *params = helper->params;
 	float depth_min = params->depth_min;
 	float depth_max = params->depth_max;
@@ -1133,7 +1138,7 @@ __device__ void CheckerboardPropagationStrong(
 	curandState *rand_states = helper->rand_states_cuda;
 	unsigned int *selected_views = helper->selected_views_cuda;
 	PatchMatchParams *params = helper->params;
-	const Camera *cameras = helper->cameras_cuda;
+	const Camera *cameras = c_cameras;
 	int num_images = params->num_images;
 
 	if (p.x >= width || p.y >= height) {
@@ -1477,7 +1482,7 @@ __device__ void CheckerboardPropagationWeak(
 	curandState *rand_states = helper->rand_states_cuda;
 	unsigned int *selected_views = helper->selected_views_cuda;
 	PatchMatchParams *params = helper->params;
-	const Camera *cameras = helper->cameras_cuda;
+	const Camera *cameras = c_cameras;
 	int num_images = params->num_images;
 
 	if (p.x >= width || p.y >= height) {
@@ -2715,6 +2720,8 @@ void APD::RunPatchMatch() {
 	block_size_half.x = BLOCK_W;
 	block_size_half.y = BLOCK_H;
 	block_size_half.z = 1;
+
+	CUDA_SAFE_CALL(cudaMemcpyToSymbol(c_cameras, &cameras[0], sizeof(Camera) * num_images));
 
 	{
 		BENCH_PHASE("patchmatch.init");
