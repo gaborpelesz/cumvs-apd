@@ -410,6 +410,20 @@ APD::~APD() {
 
 }
 
+// The float image of scene image `id`, converted on first use and then shared.
+static const cv::Mat &FloatImage(Scene &scene, int id)
+{
+	if (scene.images_float.size() != scene.images.size()) {
+		scene.images_float.resize(scene.images.size());
+	}
+	cv::Mat &image_float = scene.images_float[id];
+	if (image_float.empty()) {
+		cv::Mat_<uint8_t> image_uint = scene.images[id];
+		image_uint.convertTo(image_float, CV_32FC1);
+	}
+	return image_float;
+}
+
 void APD::InputInitialization() {
 	APD_REGION_BEGIN(region_convert, "in.convert");
 	images.clear();
@@ -418,19 +432,14 @@ void APD::InputInitialization() {
 	// read ref image and src images
 	// ref
 	{ 
-		cv::Mat_<uint8_t> image_uint = problem.scene->images[problem.ref_image_id];
-		cv::Mat image_float;
-		image_uint.convertTo(image_float, CV_32FC1);
+		const cv::Mat &image_float = FloatImage(*problem.scene, problem.ref_image_id);
 		images.push_back(image_float);
 		width = image_float.cols;
 		height = image_float.rows;
 	}
 	// src
 	for (const auto &src_idx : problem.src_image_ids) {
-		cv::Mat_<uint8_t> image_uint = problem.scene->images[src_idx];
-		cv::Mat image_float;
-		image_uint.convertTo(image_float, CV_32FC1);
-		images.push_back(image_float);
+		images.push_back(FloatImage(*problem.scene, src_idx));
 		// assert: images_float.cols == width;
 		// assert: images_float.rows == height;
 	}
@@ -471,8 +480,14 @@ void APD::InputInitialization() {
 	// =================================================
 	APD_REGION_BEGIN(region_resize, "in.resize");
 	// scale images
+	Scene &scene = *problem.scene;
+	if (scene.images_scaled_size != problem.scale_size) {
+		scene.images_scaled.assign(scene.images.size(), cv::Mat());
+		scene.images_scaled_size = problem.scale_size;
+	}
 	if (problem.scale_size != 1) {
 		for (int i = 0; i < num_images; ++i) {
+			const int image_id = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
 			const float factor = 1.0f / (float)(problem.scale_size);
 			const int new_cols = std::round(images[i].cols * factor);
 			const int new_rows = std::round(images[i].rows * factor);
@@ -480,12 +495,16 @@ void APD::InputInitialization() {
 			const float scale_x = new_cols / static_cast<float>(images[i].cols);
 			const float scale_y = new_rows / static_cast<float>(images[i].rows);
 
-			cv::Mat_<float> scaled_image_float;
-			cv::resize(images[i], scaled_image_float, cv::Size(new_cols, new_rows), 0, 0, cv::INTER_LINEAR);
-			images[i] = scaled_image_float.clone();
+			cv::Mat &scaled_image = scene.images_scaled[image_id];
+			if (scaled_image.empty()) {
+				cv::Mat_<float> scaled_image_float;
+				cv::resize(images[i], scaled_image_float, cv::Size(new_cols, new_rows), 0, 0, cv::INTER_LINEAR);
+				scaled_image = scaled_image_float;
+			}
+			images[i] = scaled_image;
 
-			width = scaled_image_float.cols;
-			height = scaled_image_float.rows;
+			width = scaled_image.cols;
+			height = scaled_image.rows;
 
 			cameras[i].K[0] *= scale_x;
 			cameras[i].K[2] *= scale_x;

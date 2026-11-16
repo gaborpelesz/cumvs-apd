@@ -102,6 +102,12 @@ struct Scene {
 	std::vector<cv::Mat> images;          // CV_8UC1, as imread(IMREAD_GRAYSCALE)
 	std::vector<cv::Mat> color_images;    // CV_8UC3, as imread(IMREAD_COLOR)
 	std::vector<Camera> cameras;          // as ReadCamera, at the size of the images
+	// Float copies of the images, filled on first use by InuputInitialization and
+	// shared read-only by every later pass: each image converted once per run, and
+	// resized once per scale.
+	std::vector<cv::Mat> images_float;    // CV_32FC1, images[i] converted
+	int images_scaled_size = 0;           // the scale_size images_scaled belongs to
+	std::vector<cv::Mat> images_scaled;   // CV_32FC1, images_float[i] resized
 	// Results.
 	std::vector<cv::Mat> depths;          // CV_32FC1
 	std::vector<cv::Mat> normals;         // CV_32FC3
