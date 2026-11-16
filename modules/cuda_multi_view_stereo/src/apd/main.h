@@ -111,8 +111,32 @@ struct Scene {
 	// Host buffers that never leave a pass, kept so that a pass reuses the previous
 	// pass's memory instead of mapping (and zero-filling) fresh pages. Reallocated
 	// only when the size changes.
-	cv::Mat work_planes;                  // CV_32FC4, APD::plane_hypotheses_host
 	cv::Mat work_neighbours_map;          // CV_32SC1, APD::neighbours_map_host
+	// APD::plane_hypotheses_host, page-locked so that the host-device copies of the
+	// planes run at full DMA rate.
+	float4 *work_planes = nullptr;
+	size_t work_planes_count = 0;
+	// Device copies of pass inputs that change less often than once per pass.
+	// The images of one scale never change: each view is uploaded once per scale.
+	int image_arrays_scale = 0;           // the scale_size image_arrays belong to
+	std::vector<cudaArray *> image_arrays; // per view, nullptr until first uploaded
+	// The depth of a view changes once per sweep; its device copy is uploaded again
+	// only when depth_versions says the scene's depth has been replaced since.
+	struct DepthArray {
+		cudaArray *array = nullptr;
+		int width = 0;
+		int height = 0;
+		int version = -1;                 // depth_versions value uploaded
+	};
+	std::vector<int> depth_versions;      // per view, bumped when depths[i] is stored
+	std::vector<DepthArray> depth_arrays; // per view
+	// Frees the device copies and the page-locked buffer (APD.cpp).
+	void ReleaseDeviceCache();
+	void ReleaseImageArrays();
+	Scene() = default;
+	Scene(const Scene &) = delete;
+	Scene &operator=(const Scene &) = delete;
+	~Scene() { ReleaseDeviceCache(); }
 	// Results.
 	std::vector<cv::Mat> depths;          // CV_32FC1
 	std::vector<cv::Mat> normals;         // CV_32FC3

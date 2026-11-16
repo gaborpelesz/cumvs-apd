@@ -125,20 +125,29 @@ void ProcessProblem(const Problem &problem) {
 	cv::Mat pixel_states = APD.GetPixelStates();
 	{
 	APD_REGION("result_readback");
-	for (int r = 0; r < height; ++r) {
-		for (int c = 0; c < width; ++c) {
-			float4 plane_hypothesis = APD.GetPlaneHypothesis(r, c);
-			depth.at<float>(r, c) = plane_hypothesis.w;
-			if (depth.at<float>(r, c) < APD.GetDepthMin() || depth.at<float>(r, c) > APD.GetDepthMax()) {
-				depth.at<float>(r, c) = 0;
-				pixel_states.at<uchar>(r, c) = UNKNOWN;
+	const float depth_min = APD.GetDepthMin();
+	const float depth_max = APD.GetDepthMax();
+	// pixels are independent: rows are split over OpenCV's thread pool (same per-pixel code)
+	cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &rows) {
+		for (int r = rows.start; r < rows.end; ++r) {
+			float *depth_row = depth.ptr<float>(r);
+			cv::Vec3f *normal_row = normal.ptr<cv::Vec3f>(r);
+			uchar *state_row = pixel_states.ptr<uchar>(r);
+			for (int c = 0; c < width; ++c) {
+				float4 plane_hypothesis = APD.GetPlaneHypothesis(r, c);
+				depth_row[c] = plane_hypothesis.w;
+				if (depth_row[c] < depth_min || depth_row[c] > depth_max) {
+					depth_row[c] = 0;
+					state_row[c] = UNKNOWN;
+				}
+				normal_row[c] = cv::Vec3f(plane_hypothesis.x, plane_hypothesis.y, plane_hypothesis.z);
 			}
-			normal.at<cv::Vec3f>(r, c) = cv::Vec3f(plane_hypothesis.x, plane_hypothesis.y, plane_hypothesis.z);
 		}
-	}
+	});
 	}
 	
 	problem.scene->depths[problem.ref_image_id] = depth;
+	problem.scene->depth_versions[problem.ref_image_id]++;
 	problem.scene->normals[problem.ref_image_id] = normal;
 	problem.scene->weaks[problem.ref_image_id] = pixel_states;
 	problem.scene->selected_views[problem.ref_image_id] = APD.GetSelectedViews();
@@ -217,6 +226,7 @@ void Reconstruct(const SceneInput &input, std::vector<cv::Vec3f> &points, std::v
 		scene.cameras.push_back(MakeCamera(input.K[i], input.R[i], input.t[i], input.depth_min[i], input.depth_max[i]));
 	}
 	scene.depths.resize(num_inputs);
+	scene.depth_versions.assign(num_inputs, 0);
 	scene.normals.resize(num_inputs);
 	scene.weaks.resize(num_inputs);
 	scene.selected_views.resize(num_inputs);
@@ -287,6 +297,11 @@ void Reconstruct(const SceneInput &input, std::vector<cv::Vec3f> &points, std::v
 			iteration_index++;
 		}
 		std::cout << "Round: " << i << " done\n";
+	}
+	{
+		// the device copies and the page-locked plane buffer are not needed by the fusion
+		APD_REGION("cache.free");
+		scene.ReleaseDeviceCache();
 	}
 
 	std::vector<PointList> PointCloud;

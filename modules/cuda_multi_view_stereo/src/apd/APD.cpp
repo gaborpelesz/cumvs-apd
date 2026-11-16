@@ -374,19 +374,17 @@ APD::APD(const Problem &problem) {
 APD::~APD() {
 	APD_REGION("pass.free");
 	// plane_hypotheses_host points into Scene::work_planes, which outlives the pass
-	// free images
+	// free images (the arrays belong to Scene::image_arrays and outlive the pass)
 	{
 		for (int i = 0; i < num_images; ++i) {
 			cudaDestroyTextureObject(texture_objects_host.images[i]);
-			cudaFreeArray(cuArray[i]);
 		}
 		cudaFree(texture_objects_cuda);
 	}
-	// may free depths
+	// may free depths (the arrays belong to Scene::depth_arrays)
 	if (params_host.geom_consistency) {
 		for (int i = 0; i < num_images; ++i) {
 			cudaDestroyTextureObject(texture_depths_host.images[i]);
-			cudaFreeArray(cuDepthArray[i]);
 		}
 		cudaFree(texture_depths_cuda);
 	}
@@ -587,8 +585,18 @@ void APD::InputInitialization() {
 	APD_REGION_BEGIN(region_planes, "in.planes");
 	// reused buffer; FIRST_INIT uploads it unfilled, as before (RandomInitialization writes
 	// every plane before reading it in that state)
-	problem.scene->work_planes.create(cameras[0].height, cameras[0].width, CV_32FC4);
-	plane_hypotheses_host = problem.scene->work_planes.ptr<float4>(0);
+	{
+		Scene &scene = *problem.scene;
+		const size_t count = (size_t)cameras[0].height * cameras[0].width;
+		if (scene.work_planes_count != count) {
+			if (scene.work_planes) {
+				cudaFreeHost(scene.work_planes);
+			}
+			CUDA_SAFE_CALL(cudaHostAlloc((void **)&scene.work_planes, count * sizeof(float4), cudaHostAllocDefault));
+			scene.work_planes_count = count;
+		}
+		plane_hypotheses_host = scene.work_planes;
+	}
 	if (params_host.state == FIRST_INIT) {
 		selected_views_host = cv::Mat::zeros(height, width, CV_32SC1);
 	}
@@ -636,10 +644,24 @@ void APD::CudaSpaceInitialization() {
 	// =================================================
 	// move images to gpu
 	APD_REGION_BEGIN(region_images, "up.images");
+	Scene &scene = *problem.scene;
+	// the images of a scale never change: each view's array is uploaded by the first pass
+	// that uses it at this scale and shared by the later ones
+	if (scene.image_arrays_scale != problem.scale_size) {
+		APD_REGION("up.cache_free");
+		scene.ReleaseImageArrays();
+		scene.image_arrays_scale = problem.scale_size;
+	}
+	scene.image_arrays.resize(scene.images.size(), nullptr);
 	for (int i = 0; i < num_images; ++i) {
-		cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-		{ APD_REGION("up.alloc"); cudaMallocArray(&cuArray[i], &channelDesc, width, height); }
-		{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cuArray[i], 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+		const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
+		cudaArray *&cached = scene.image_arrays[view];
+		if (cached == nullptr) {
+			cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
+			{ APD_REGION("up.alloc"); cudaMallocArray(&cached, &channelDesc, width, height); }
+			{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached, 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+		}
+		cuArray[i] = cached;
 		struct cudaResourceDesc resDesc;
 		memset(&resDesc, 0, sizeof(cudaResourceDesc));
 		resDesc.resType = cudaResourceTypeArray;
@@ -659,12 +681,31 @@ void APD::CudaSpaceInitialization() {
 	// may move depths to gpu
 	APD_REGION_BEGIN(region_depths, "up.depths");
 	if (params_host.geom_consistency) {
+		scene.depth_arrays.resize(scene.images.size());
 		for (int i = 0; i < num_images; ++i) {
 			int height = depths[i].rows;
 			int width = depths[i].cols;
-			cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-			{ APD_REGION("up.alloc"); cudaMallocArray(&cuDepthArray[i], &channelDesc, width, height); }
-			{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cuDepthArray[i], 0, 0, depths[i].ptr<float>(), depths[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+			// a view's depth array is uploaded again only when the scene's depth of that view
+			// was replaced since the last upload (or the size differs)
+			const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
+			Scene::DepthArray &cached = scene.depth_arrays[view];
+			if (cached.array != nullptr && (cached.width != width || cached.height != height)) {
+				APD_REGION("up.cache_free");
+				cudaFreeArray(cached.array);
+				cached = Scene::DepthArray();
+			}
+			if (cached.array == nullptr) {
+				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
+				{ APD_REGION("up.alloc"); cudaMallocArray(&cached.array, &channelDesc, width, height); }
+				cached.width = width;
+				cached.height = height;
+				cached.version = -1;
+			}
+			if (cached.version != scene.depth_versions[view]) {
+				{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached.array, 0, 0, depths[i].ptr<float>(), depths[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+				cached.version = scene.depth_versions[view];
+			}
+			cuDepthArray[i] = cached.array;
 			struct cudaResourceDesc resDesc;
 			memset(&resDesc, 0, sizeof(cudaResourceDesc));
 			resDesc.resType = cudaResourceTypeArray;
@@ -753,6 +794,33 @@ void APD::SetDataPassHelperInCuda() {
 #endif // DEBUG_COST_LINE
 	cudaMalloc((void**)(&helper_cuda), sizeof(DataPassHelper));
 	cudaMemcpy(helper_cuda, &helper_host, sizeof(DataPassHelper), cudaMemcpyHostToDevice);
+}
+
+void Scene::ReleaseImageArrays()
+{
+	for (auto &array : image_arrays) {
+		if (array != nullptr) {
+			cudaFreeArray(array);
+		}
+	}
+	image_arrays.clear();
+	image_arrays_scale = 0;
+}
+
+void Scene::ReleaseDeviceCache()
+{
+	ReleaseImageArrays();
+	for (auto &cached : depth_arrays) {
+		if (cached.array != nullptr) {
+			cudaFreeArray(cached.array);
+		}
+	}
+	depth_arrays.clear();
+	if (work_planes != nullptr) {
+		cudaFreeHost(work_planes);
+		work_planes = nullptr;
+		work_planes_count = 0;
+	}
 }
 
 float4 APD::GetPlaneHypothesis(int r, int c) {
