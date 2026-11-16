@@ -1987,22 +1987,63 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  		return;
  	}
  	float weight[32];
+ 	// Only the first NEIGHBOUR_NUM - 1 entries of the stable sort below are used. They are
+ 	// kept in registers by a stable insertion that drops everything past that rank; empty
+ 	// ranks hold (-1, -1) with weight +inf, as the unsorted tail does. A NaN weight breaks the
+ 	// order this relies on, so then the full insertion sort runs as before.
+ 	short2 kept_points[NEIGHBOUR_NUM - 1];
+ 	float kept_weights[NEIGHBOUR_NUM - 1];
+ #pragma unroll
+ 	for (int k = 0; k < NEIGHBOUR_NUM - 1; ++k) {
+ 		kept_points[k] = make_short2(-1, -1);
+ 		kept_weights[k] = INFINITY;
+ 	}
+ 	bool weight_is_nan = false;
  	for (int i = 0; i < valid_count; ++i) {
  		const float3 &temp_point = strong_points_valid_3d[i];
  		float distance = fabs(best_plane.x * temp_point.x + best_plane.y * temp_point.y + best_plane.z * temp_point.z + best_plane.w);
  		if (distance / depth_diff >= ransac_threshold) {
  			strong_points_valid[i] = make_short2(-1, -1);
 			weight[i] = FLT_MAX;
-			continue;
  		}
- 		if (i == use_a_index || i == use_b_index || i == use_c_index) {
- 			distance -= 1;
+ 		else {
+ 			if (i == use_a_index || i == use_b_index || i == use_c_index) {
+ 				distance -= 1;
+ 			}
+			weight[i] = distance;
  		}
-		weight[i] = distance;
+ 		const float w = weight[i];
+ 		const short2 p = strong_points_valid[i];
+ 		weight_is_nan = weight_is_nan || isnan(w);
+ 		if (w < kept_weights[NEIGHBOUR_NUM - 2]) { // w moves in front of every kept entry with a larger weight
+ #pragma unroll
+ 			for (int k = NEIGHBOUR_NUM - 2; k > 0; --k) {
+ 				if (w < kept_weights[k - 1]) {
+ 					kept_weights[k] = kept_weights[k - 1];
+ 					kept_points[k] = kept_points[k - 1];
+ 				}
+ 				else if (w < kept_weights[k]) {
+ 					kept_weights[k] = w;
+ 					kept_points[k] = p;
+ 				}
+ 			}
+ 			if (w < kept_weights[0]) {
+ 				kept_weights[0] = w;
+ 				kept_points[0] = p;
+ 			}
+ 		}
  	}
- 	sort_small_weighted(strong_points_valid, weight, valid_count);
- 	for (int i = 1; i < NEIGHBOUR_NUM; ++i) {
- 		neighbours[i] = strong_points_valid[i - 1];
+ 	if (weight_is_nan) {
+ 		sort_small_weighted(strong_points_valid, weight, valid_count);
+ 		for (int i = 1; i < NEIGHBOUR_NUM; ++i) {
+ 			neighbours[i] = strong_points_valid[i - 1];
+ 		}
+ 	}
+ 	else {
+ #pragma unroll
+ 		for (int i = 1; i < NEIGHBOUR_NUM; ++i) {
+ 			neighbours[i] = kept_points[i - 1];
+ 		}
  	}
  	*rand_state_global = rand_state_local;
  	*weak_reliable = 1;
