@@ -6,7 +6,10 @@
 
 #include "APD.h"
 #include "bench_timer.h"
+#include "region_timer.h"
+
 #include <algorithm>
+#include <cstring>
 
 namespace apd {
 
@@ -369,6 +372,7 @@ APD::APD(const Problem &problem) {
 }
 
 APD::~APD() {
+	APD_REGION("pass.free");
 	delete[] plane_hypotheses_host;
 	// free images
 	{
@@ -407,6 +411,7 @@ APD::~APD() {
 }
 
 void APD::InputInitialization() {
+	APD_REGION_BEGIN(region_convert, "in.convert");
 	images.clear();
 	cameras.clear();
 	// =================================================
@@ -433,7 +438,9 @@ void APD::InputInitialization() {
 		std::cerr << "Can't process so much images: " << images.size() << std::endl;
 		exit(EXIT_FAILURE);
 	}
+	APD_REGION_END(region_convert);
 	// =================================================
+	APD_REGION_BEGIN(region_cameras, "in.cameras");
 	// read ref camera and src camera
 	// ref
 	{
@@ -460,7 +467,9 @@ void APD::InputInitialization() {
 	std::cout << "Read images and camera done\n";
 	std::cout << "Depth range: " << params_host.depth_min << " " << params_host.depth_max << std::endl;
 	std::cout << "Num images: " << params_host.num_images << std::endl;
+	APD_REGION_END(region_cameras);
 	// =================================================
+	APD_REGION_BEGIN(region_resize, "in.resize");
 	// scale images
 	if (problem.scale_size != 1) {
 		for (int i = 0; i < num_images; ++i) {
@@ -488,7 +497,9 @@ void APD::InputInitialization() {
 		std::cout << "Scale images and cameras done\n";
 	}
 	std::cout << "Image size: " << width << " * " << height << std::endl;
+	APD_REGION_END(region_resize);
 	// =================================================
+	APD_REGION_BEGIN(region_geom_depths, "in.geom_depths");
 	// read depth form geom consistency
 	if (params_host.geom_consistency) {
 		depths.clear();
@@ -505,7 +516,9 @@ void APD::InputInitialization() {
 		}
 
 	}
+	APD_REGION_END(region_geom_depths);
 	// =================================================
+	APD_REGION_BEGIN(region_weak, "in.weak");
 	// read weak info
 	if (params_host.use_APD) {
 		if (problem.scene->weaks[problem.ref_image_id].empty()) {
@@ -515,7 +528,9 @@ void APD::InputInitialization() {
 		weak_info_host = problem.scene->weaks[problem.ref_image_id].clone();
 		if (weak_info_host.cols != width || weak_info_host.rows != height) {
 			std::cerr << "Weak info doesn't match the images' size!\n";
+			APD_REGION_BEGIN(region_upsample_weak, "in.upsample.weak");
 			RescaleMatToTargetSize<uchar>(weak_info_host, weak_info_host, cv::Size(width, height));
+			APD_REGION_END(region_upsample_weak);
 			std::cout << "Scale done\n";
 		}
 		
@@ -542,7 +557,9 @@ void APD::InputInitialization() {
 			}
 		}
 	}
+	APD_REGION_END(region_weak);
 	// =================================================
+	APD_REGION_BEGIN(region_planes, "in.planes");
 	plane_hypotheses_host = new float4[cameras[0].height * cameras[0].width];
 	selected_views_host = cv::Mat::zeros(height, width, CV_32SC1);
 	if (params_host.state != FIRST_INIT) {
@@ -551,9 +568,12 @@ void APD::InputInitialization() {
 		cv::Mat normal = problem.scene->normals[problem.ref_image_id].clone();
 		if (depth.cols != width || depth.rows != height || normal.cols != width || normal.rows != height) {
 			std::cerr << "Depth and Normal doesn't match the images' size!\n";
+			APD_REGION_BEGIN(region_upsample_depth_normal, "in.upsample.depth_normal");
 			RescaleMatToTargetSize<float>(depth, depth, cv::Size2i(width, height));
 			RescaleMatToTargetSize<cv::Vec3f>(normal, normal, cv::Size2i(width, height));
+			APD_REGION_END(region_upsample_depth_normal);
 		}
+		APD_REGION_BEGIN(region_plane_fill, "in.plane_fill");
 		for (int col = 0; col < width; ++col) {
 			for (int row = 0; row < height; ++row) {
 				int center = row * width + col;
@@ -563,24 +583,29 @@ void APD::InputInitialization() {
 				plane_hypotheses_host[center].z = normal.at<cv::Vec3f>(row, col)[2];
 			}
 		}
+		APD_REGION_END(region_plane_fill);
 		{
 			selected_views_host = problem.scene->selected_views[problem.ref_image_id].clone();
 			if (selected_views_host.cols != width || selected_views_host.rows != height) {
 				std::cerr << "Select view doesn't match the images' size!\n";
+				APD_REGION_BEGIN(region_upsample_views, "in.upsample.views");
 				RescaleMatToTargetSize<unsigned int>(selected_views_host, selected_views_host, cv::Size2i(width, height));
+				APD_REGION_END(region_upsample_views);
 			}
 		}
 	}
+	APD_REGION_END(region_planes);
 	// =================================================
 }
 
 void APD::CudaSpaceInitialization() {
 	// =================================================
 	// move images to gpu
+	APD_REGION_BEGIN(region_images, "up.images");
 	for (int i = 0; i < num_images; ++i) {
 		cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-		cudaMallocArray(&cuArray[i], &channelDesc, width, height);
-		cudaMemcpy2DToArray(cuArray[i], 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice);
+		{ APD_REGION("up.alloc"); cudaMallocArray(&cuArray[i], &channelDesc, width, height); }
+		{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cuArray[i], 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
 		struct cudaResourceDesc resDesc;
 		memset(&resDesc, 0, sizeof(cudaResourceDesc));
 		resDesc.resType = cudaResourceTypeArray;
@@ -592,18 +617,20 @@ void APD::CudaSpaceInitialization() {
 		texDesc.filterMode = cudaFilterModeLinear;
 		texDesc.readMode = cudaReadModeElementType;
 		texDesc.normalizedCoords = 0;
-		cudaCreateTextureObject(&(texture_objects_host.images[i]), &resDesc, &texDesc, NULL);
+		{ APD_REGION("up.texobj"); cudaCreateTextureObject(&(texture_objects_host.images[i]), &resDesc, &texDesc, NULL); }
 	}
-	cudaMalloc((void**)&texture_objects_cuda, sizeof(cudaTextureObjects));
-	cudaMemcpy(texture_objects_cuda, &texture_objects_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&texture_objects_cuda, sizeof(cudaTextureObjects)); }
+	{ APD_REGION("up.copy"); cudaMemcpy(texture_objects_cuda, &texture_objects_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice); }
+	APD_REGION_END(region_images);
 	// may move depths to gpu
+	APD_REGION_BEGIN(region_depths, "up.depths");
 	if (params_host.geom_consistency) {
 		for (int i = 0; i < num_images; ++i) {
 			int height = depths[i].rows;
 			int width = depths[i].cols;
 			cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-			cudaMallocArray(&cuDepthArray[i], &channelDesc, width, height);
-			cudaMemcpy2DToArray(cuDepthArray[i], 0, 0, depths[i].ptr<float>(), depths[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice);
+			{ APD_REGION("up.alloc"); cudaMallocArray(&cuDepthArray[i], &channelDesc, width, height); }
+			{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cuDepthArray[i], 0, 0, depths[i].ptr<float>(), depths[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
 			struct cudaResourceDesc resDesc;
 			memset(&resDesc, 0, sizeof(cudaResourceDesc));
 			resDesc.resType = cudaResourceTypeArray;
@@ -615,47 +642,50 @@ void APD::CudaSpaceInitialization() {
 			texDesc.filterMode = cudaFilterModeLinear;
 			texDesc.readMode = cudaReadModeElementType;
 			texDesc.normalizedCoords = 0;
-			cudaCreateTextureObject(&(texture_depths_host.images[i]), &resDesc, &texDesc, NULL);
+			{ APD_REGION("up.texobj"); cudaCreateTextureObject(&(texture_depths_host.images[i]), &resDesc, &texDesc, NULL); }
 		}
-		cudaMalloc((void**)&texture_depths_cuda, sizeof(cudaTextureObjects));
-		cudaMemcpy(texture_depths_cuda, &texture_depths_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice);
+		{ APD_REGION("up.alloc"); cudaMalloc((void**)&texture_depths_cuda, sizeof(cudaTextureObjects)); }
+		{ APD_REGION("up.copy"); cudaMemcpy(texture_depths_cuda, &texture_depths_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice); }
 	}
+	APD_REGION_END(region_depths);
 	// =================================================
+	APD_REGION_BEGIN(region_buffers, "up.buffers");
 	// move camera to gpu
-	cudaMalloc((void**)&cameras_cuda, sizeof(Camera) * (num_images));
-	cudaMemcpy(cameras_cuda, &cameras[0], sizeof(Camera) * (num_images), cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&cameras_cuda, sizeof(Camera) * (num_images)); }
+	{ APD_REGION("up.copy"); cudaMemcpy(cameras_cuda, &cameras[0], sizeof(Camera) * (num_images), cudaMemcpyHostToDevice); }
 	// malloc memory for important data structure
 	const int length = width * height;
 	// define cost
-	cudaMalloc((void**)&costs_cuda, sizeof(float) * length);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&costs_cuda, sizeof(float) * length); }
 	// malloc memory for rand states
-	cudaMalloc((void**)&rand_states_cuda, sizeof(curandState) * length);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&rand_states_cuda, sizeof(curandState) * length); }
 	// malloc for selected_views
-	cudaMalloc((void**)&selected_views_cuda, sizeof(unsigned int) * length);
-	cudaMemcpy(selected_views_cuda, selected_views_host.ptr<unsigned int>(0), sizeof(unsigned int) * length, cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&selected_views_cuda, sizeof(unsigned int) * length); }
+	{ APD_REGION("up.copy"); cudaMemcpy(selected_views_cuda, selected_views_host.ptr<unsigned int>(0), sizeof(unsigned int) * length, cudaMemcpyHostToDevice); }
 	// view weight
-	cudaMalloc((void**)&view_weight_cuda, sizeof(uchar) * length * MAX_IMAGES);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&view_weight_cuda, sizeof(uchar) * length * MAX_IMAGES); }
 	// move plane hypotheses to gpu
-	cudaMalloc((void**)&plane_hypotheses_cuda, sizeof(float4) * length);
-	cudaMemcpy(plane_hypotheses_cuda, plane_hypotheses_host, sizeof(float4) * length, cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&plane_hypotheses_cuda, sizeof(float4) * length); }
+	{ APD_REGION("up.copy"); cudaMemcpy(plane_hypotheses_cuda, plane_hypotheses_host, sizeof(float4) * length, cudaMemcpyHostToDevice); }
 	// malloc memory for fit plane 
-	cudaMalloc((void**)&fit_plane_hypotheses_cuda, sizeof(float4) * length);
-	cudaMemset(fit_plane_hypotheses_cuda, 0, sizeof(float4) * length);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)&fit_plane_hypotheses_cuda, sizeof(float4) * length); }
+	{ APD_REGION("up.memset"); cudaMemset(fit_plane_hypotheses_cuda, 0, sizeof(float4) * length); }
 	// malloc memory for weak info
-	cudaMalloc((void **)(&weak_info_cuda), length * sizeof(uchar));
-	cudaMemcpy(weak_info_cuda, weak_info_host.ptr<uchar>(0), length * sizeof(uchar), cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&weak_info_cuda), length * sizeof(uchar)); }
+	{ APD_REGION("up.copy"); cudaMemcpy(weak_info_cuda, weak_info_host.ptr<uchar>(0), length * sizeof(uchar), cudaMemcpyHostToDevice); }
 	// malloc memory for weak reliable info
-	cudaMalloc((void **)(&weak_reliable_cuda), length * sizeof(uchar));
+	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&weak_reliable_cuda), length * sizeof(uchar)); }
 	// malloc memory for nearest strong points
-	cudaMalloc((void**)(&weak_nearest_strong), length * sizeof(short2));
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&weak_nearest_strong), length * sizeof(short2)); }
 	// move neighbour map to gpu
-	cudaMalloc((void**)(&neigbours_map_cuda), length * sizeof(int));
-	cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&neigbours_map_cuda), length * sizeof(int)); }
+	{ APD_REGION("up.copy"); cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice); }
 	// malloc memory for deformable ncc
-	cudaMalloc((void **)(&neighbours_cuda), weak_count * NEIGHBOUR_NUM * sizeof(short2));
+	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&neighbours_cuda), weak_count * NEIGHBOUR_NUM * sizeof(short2)); }
 	// move param to gpu
-	cudaMalloc((void**)(&params_cuda), sizeof(PatchMatchParams));
-	cudaMemcpy(params_cuda, &params_host, sizeof(PatchMatchParams), cudaMemcpyHostToDevice);
+	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&params_cuda), sizeof(PatchMatchParams)); }
+	{ APD_REGION("up.copy"); cudaMemcpy(params_cuda, &params_host, sizeof(PatchMatchParams), cudaMemcpyHostToDevice); }
+	APD_REGION_END(region_buffers);
 	// =================================================
 #ifdef DEBUG_COST_LINE
 	cudaMalloc((void**)(&weak_ncc_cost_cuda), sizeof(float) * width * height * 61);
@@ -663,6 +693,7 @@ void APD::CudaSpaceInitialization() {
 }
 
 void APD::SetDataPassHelperInCuda() {
+	APD_REGION("up.helper");
 	helper_host.width = this->width;
 	helper_host.height = this->height;
 	helper_host.ref_index = this->problem.ref_image_id;
@@ -716,6 +747,50 @@ float APD::GetDepthMin() {
 
 float APD::GetDepthMax() {
 	return params_host.depth_max;
+}
+
+// ---- input hashes (analysis only) ----
+static unsigned long long HashBytes(const unsigned char *p, size_t n, unsigned long long h)
+{
+	const unsigned long long k = 0x9E3779B97F4A7C15ULL;
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8) {
+		unsigned long long w;
+		memcpy(&w, p + i, 8);
+		h = (h ^ w) * k;
+		h ^= h >> 29;
+	}
+	for (; i < n; ++i) {
+		h = (h ^ p[i]) * k;
+		h ^= h >> 29;
+	}
+	return h;
+}
+
+bool InputHashEnabled()
+{
+	static const bool on = [] {
+		const char *value = getenv("APD_HASH_INPUTS");
+		return value && *value && *value != '0';
+	}();
+	return on;
+}
+
+// Row by row over the visible width, so padding between rows is not hashed.
+void APD::HashInputs()
+{
+	const std::string tag = StringPrintf("INHASH scale=%d img=%d iter=%d state=%d", problem.scale_size, problem.ref_image_id, problem.iteration, (int)problem.params.state);
+	for (int i = 0; i < num_images; ++i) {
+		const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
+		const cv::Mat &image = images[i];
+		unsigned long long h = 0xcbf29ce484222325ULL;
+		for (int r = 0; r < image.rows; ++r) {
+			h = HashBytes(image.ptr<unsigned char>(r), (size_t)image.cols * image.elemSize(), h);
+		}
+		const unsigned long long hc = HashBytes(reinterpret_cast<const unsigned char *>(&cameras[i]), sizeof(Camera), 0xcbf29ce484222325ULL);
+		std::cout << tag << StringPrintf(" slot=%d view=%d type=%d %dx%d image=%016llx camera=%016llx", i, view, image.type(), image.cols, image.rows, h, hc) << std::endl;
+	}
+	std::cout << tag << StringPrintf(" size=%dx%d num_images=%d", width, height, num_images) << std::endl;
 }
 
 void RescaleImageAndCamera(cv::Mat &src, cv::Mat &dst, cv::Mat &depth, Camera &camera)

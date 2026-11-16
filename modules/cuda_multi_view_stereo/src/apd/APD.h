@@ -89,6 +89,9 @@ public:
 	int GetHeight();
 	float GetDepthMin();
 	float GetDepthMax();
+	// Analysis only (APD_HASH_INPUTS=1): prints a hash of every image and camera
+	// this pass uploads, one INHASH line each. Reads only.
+	void HashInputs();
 private:
 	void GenerateWeakFromImage();
 
@@ -152,6 +155,8 @@ private:
 	float *weak_ncc_cost_cuda;
 #endif // DEBUG_COST_LINE
 };
+// True when APD_HASH_INPUTS is set to something other than "" or "0".
+bool InputHashEnabled();
 } // namespace apd
 
 #endif // !_APD_H_

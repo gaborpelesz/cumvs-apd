@@ -6,6 +6,7 @@
 
 #include "APD.h"
 #include "bench_timer.h"
+#include "region_timer.h"
 
 namespace apd {
 
@@ -2591,7 +2592,7 @@ void APD::RunPatchMatch() {
 	#endif // DEBUG_COST_LINE
 	}
 	{
-		BENCH_PHASE("patchmatch.readback");
+		APD_REGION("patchmatch.readback");
 		cudaMemcpy(plane_hypotheses_host, plane_hypotheses_cuda, sizeof(float4) * width * height, cudaMemcpyDeviceToHost);
 		cudaMemcpy(weak_info_host.ptr<uchar>(0), weak_info_cuda, width * height * sizeof(uchar), cudaMemcpyDeviceToHost);
 		cudaMemcpy(selected_views_host.ptr<unsigned int>(0), selected_views_cuda, width * height * sizeof(unsigned int), cudaMemcpyDeviceToHost);

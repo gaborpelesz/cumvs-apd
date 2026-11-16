@@ -8,6 +8,7 @@
 #include "APD.h"
 #include "apd_mvs.h"
 #include "bench_timer.h"
+#include "region_timer.h"
 
 #include <stdexcept>
 
@@ -102,11 +103,14 @@ void ProcessProblem(const Problem &problem) {
 
 	APD APD(problem);
 	{
-		BENCH_PHASE("input_load");
+		APD_REGION("input_load");
 		APD.InputInitialization();
 	}
+	if (InputHashEnabled()) {
+		APD.HashInputs();
+	}
 	{
-		BENCH_PHASE("device_upload");
+		APD_REGION("device_upload");
 		APD.CudaSpaceInitialization();
 		APD.SetDataPassHelperInCuda();
 	}
@@ -120,7 +124,7 @@ void ProcessProblem(const Problem &problem) {
 	cv::Mat normal = cv::Mat(height, width, CV_32FC3);
 	cv::Mat pixel_states = APD.GetPixelStates();
 	{
-	BENCH_PHASE("result_readback");
+	APD_REGION("result_readback");
 	for (int r = 0; r < height; ++r) {
 		for (int c = 0; c < width; ++c) {
 			float4 plane_hypothesis = APD.GetPlaneHypothesis(r, c);
