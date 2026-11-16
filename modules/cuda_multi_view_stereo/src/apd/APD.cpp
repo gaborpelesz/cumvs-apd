@@ -6,6 +6,7 @@
 
 #include "APD.h"
 #include "bench_timer.h"
+#include <algorithm>
 
 namespace apd {
 
@@ -754,11 +755,10 @@ void RescaleMatToTargetSize(const cv::Mat &src, cv::Mat &dst, const cv::Size2i &
 
 	for (int r = 0; r < target_size.height; ++r) {
 		for (int c = 0; c < target_size.width; ++c) {
-			int o_r = static_cast<int>(r / scale_x);
-			int o_c = static_cast<int>(c / scale_y);
-			if (o_r < 0 || o_c < 0 || o_r >= src_clone.rows || o_c >= src_clone.cols) {
-				continue;
-			}
+			// rows follow the height ratio (scale_y), columns the width ratio (scale_x); the last
+			// source row/column is clamped so that every destination pixel is written
+			const int o_r = std::min(static_cast<int>(r / scale_y), src_clone.rows - 1);
+			const int o_c = std::min(static_cast<int>(c / scale_x), src_clone.cols - 1);
 			dst.at<TYPE>(r, c) = src_clone.at<TYPE>(o_r, o_c);
 		}
 	}
