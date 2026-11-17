@@ -727,7 +727,7 @@ void APD::CudaSpaceInitialization() {
 			memset(&texDesc, 0, sizeof(cudaTextureDesc));
 			texDesc.addressMode[0] = cudaAddressModeWrap;
 			texDesc.addressMode[1] = cudaAddressModeWrap;
-			texDesc.filterMode = cudaFilterModeLinear;
+			texDesc.filterMode = cudaFilterModePoint;  // depths: fetched only at texel centres, (int)x + 0.5
 			texDesc.readMode = cudaReadModeElementType;
 			texDesc.normalizedCoords = 0;
 			{ APD_REGION("up.texobj"); cudaCreateTextureObject(&(texture_depths_host.images[i]), &resDesc, &texDesc, NULL); }
