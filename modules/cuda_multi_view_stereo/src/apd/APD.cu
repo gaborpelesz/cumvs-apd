@@ -2259,6 +2259,16 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  }
 
 
+// The pixel's 32 view weights (uchar, MAX_IMAGES per pixel, 16-byte aligned rows) held in two
+// uint4 registers; byte j of them, without an indexed (local-memory) array.
+__device__ __forceinline__ unsigned ViewWeightByte(const uint4 &lo, const uint4 &hi, const int j)
+{
+	const int w = j >> 2;
+	const uint4 &q = (w & 4) ? hi : lo;
+	const unsigned v = (w & 2) ? ((w & 1) ? q.w : q.z) : ((w & 1) ? q.y : q.x);
+	return (v >> ((j & 3) * 8)) & 0xffu;
+}
+
 template <bool kU8>
 __global__ void DepthToWeak(DataPassHelper *helper) {
 	const int2 point = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -2281,7 +2291,9 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 	const Camera *cameras = helper->cameras_cuda;
 	const unsigned *selected_views = helper->selected_views_cuda;
 	const int num_images = helper->params->num_images;
-	const uchar *view_weight = &(helper->view_weight_cuda[MAX_IMAGES * center]);
+	const uint4 *view_weight_row = reinterpret_cast<const uint4 *>(&(helper->view_weight_cuda[MAX_IMAGES * center]));
+	const uint4 view_weight_lo = view_weight_row[0];
+	const uint4 view_weight_hi = view_weight_row[1];
 	float4 origin_plane_hypothesis;
 	origin_plane_hypothesis = helper->plane_hypotheses_cuda[center];
 	origin_plane_hypothesis = TransformNormal2RefCam(cameras[0], origin_plane_hypothesis);
@@ -2305,8 +2317,8 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 			if (helper->params->geom_consistency) {
 				temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
 			}
-			cost_now += (temp_cost * view_weight[view_index]);
-			weight_normal += view_weight[view_index];
+			cost_now += (temp_cost * ViewWeightByte(view_weight_lo, view_weight_hi, view_index));
+			weight_normal += ViewWeightByte(view_weight_lo, view_weight_hi, view_index);
 			float c_dist[3];
 			c_dist[0] = cameras[0].c[0] - cameras[src_index].c[0];
 			c_dist[1] = cameras[0].c[1] - cameras[src_index].c[1];
@@ -2366,11 +2378,11 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 					geom_cost = ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
 					temp_cost += helper->params->geom_factor * geom_cost;
 				}
-				p_cost += (temp_cost * view_weight[view_index]);
+				p_cost += (temp_cost * ViewWeightByte(view_weight_lo, view_weight_hi, view_index));
 				if (refine_sample) {
-					refine_cost += (ncc_cost * view_weight[view_index]);
+					refine_cost += (ncc_cost * ViewWeightByte(view_weight_lo, view_weight_hi, view_index));
 					if (helper->params->geom_consistency) {
-						refine_cost += (helper->params->geom_factor * geom_cost * view_weight[view_index]);
+						refine_cost += (helper->params->geom_factor * geom_cost * ViewWeightByte(view_weight_lo, view_weight_hi, view_index));
 					}
 				}
 			}
