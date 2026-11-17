@@ -654,13 +654,23 @@ void APD::CudaSpaceInitialization() {
 		scene.image_arrays_scale = problem.scale_size;
 	}
 	scene.image_arrays.resize(scene.images.size(), nullptr);
+	// native scale: 8-bit arrays filled from the 8-bit scene image (CUMVS's 8-bit image textures);
+	// the kernels fetch through FetchRef / FetchSrc<true>
+	const bool images_u8 = ImagesAreU8();
 	for (int i = 0; i < num_images; ++i) {
 		const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
 		cudaArray *&cached = scene.image_arrays[view];
 		if (cached == nullptr) {
-			cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-			{ APD_REGION("up.alloc"); cudaMallocArray(&cached, &channelDesc, width, height); }
-			{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached, 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+			if (images_u8) {
+				const cv::Mat &image_u8 = scene.images[view];
+				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(8, 0, 0, 0, cudaChannelFormatKindUnsigned);
+				{ APD_REGION("up.alloc"); cudaMallocArray(&cached, &channelDesc, width, height); }
+				{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached, 0, 0, image_u8.ptr<uchar>(), image_u8.step[0], width * sizeof(uchar), height, cudaMemcpyHostToDevice); }
+			} else {
+				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
+				{ APD_REGION("up.alloc"); cudaMallocArray(&cached, &channelDesc, width, height); }
+				{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached, 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+			}
 		}
 		cuArray[i] = cached;
 		struct cudaResourceDesc resDesc;
@@ -672,7 +682,9 @@ void APD::CudaSpaceInitialization() {
 		texDesc.addressMode[0] = cudaAddressModeWrap;
 		texDesc.addressMode[1] = cudaAddressModeWrap;
 		texDesc.filterMode = (i == 0 ? cudaFilterModePoint : cudaFilterModeLinear);  // reference: fetched only at texel centres
-		texDesc.readMode = cudaReadModeElementType;
+		// 8-bit sources are filtered, so they are read as normalized float (FetchSrc scales back to 0..255);
+		// the 8-bit reference is read as its stored integer
+		texDesc.readMode = (images_u8 && i != 0) ? cudaReadModeNormalizedFloat : cudaReadModeElementType;
 		texDesc.normalizedCoords = 0;
 		{ APD_REGION("up.texobj"); cudaCreateTextureObject(&(texture_objects_host.images[i]), &resDesc, &texDesc, NULL); }
 	}

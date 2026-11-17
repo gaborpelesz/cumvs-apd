@@ -94,6 +94,9 @@ public:
 	// this pass uploads, one INHASH line each. Reads only.
 	void HashInputs();
 private:
+	// The image textures are 8-bit at native scale (scale_size 1), where the images are the
+	// original 8-bit grey values; resized scales keep float textures.
+	bool ImagesAreU8() const { return problem.scale_size == 1; }
 	void GenerateWeakFromImage();
 
 	int num_images;

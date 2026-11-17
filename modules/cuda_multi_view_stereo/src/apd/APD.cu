@@ -406,10 +406,32 @@ __device__ float4 TransformNormal2RefCam(const Camera camera, float4 plane_hypot
 	return transformed_normal;
 }
 
+// Image texel fetches. kU8: the pass's images are 8-bit textures (native scale, where the images
+// are the original 8-bit grey values); the reference is fetched as its stored integer (point
+// filter), a source as normalized float with linear filtering, scaled back to 0..255. Otherwise
+// the textures hold float texels. 8-bit image textures are CUMVS's existing technique.
+template <bool kU8>
+__device__ __forceinline__ float FetchRef(const cudaTextureObject_t image, const float x, const float y)
+{
+	if (kU8) {
+		return (float)tex2D<unsigned char>(image, x, y);
+	}
+	return tex2D<float>(image, x, y);
+}
+
+template <bool kU8>
+__device__ __forceinline__ float FetchSrc(const cudaTextureObject_t image, const float x, const float y)
+{
+	if (kU8) {
+		return tex2D<float>(image, x, y) * 255.0f;
+	}
+	return tex2D<float>(image, x, y);
+}
+
 // NCC window sums (weight 1) with the window size known at compile time, so the loops
 // unroll and the texture fetches of a window can be in flight together. Same arithmetic,
 // same summation order as the runtime loop below.
-template <int RADIUS, int INCREMENT>
+template <int RADIUS, int INCREMENT, bool kU8>
 __device__ __forceinline__ void NccWindowSumsFixed(
 	const cudaTextureObject_t ref_image, const cudaTextureObject_t src_image, const float *H, const int2 c,
 	float &sum_ref, float &sum_ref_ref, float &sum_src, float &sum_src_src, float &sum_ref_src, float &bilateral_weight_sum
@@ -425,9 +447,9 @@ __device__ __forceinline__ void NccWindowSumsFixed(
 		#pragma unroll
 		for (int j = -RADIUS; j <= RADIUS; j += INCREMENT) {
 			const int2 ref_pt = make_int2(c.x + i, c.y + j);
-			const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
+			const float ref_pix = FetchRef<kU8>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
 			float2 src_pt = ComputeCorrespondingPoint(H, ref_pt);
-			const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+			const float src_pix = FetchSrc<kU8>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
 			float weight = 1.0f;
 			sum_ref_row += weight * ref_pix;
 			sum_ref_ref_row += weight * ref_pix * ref_pix;
@@ -445,6 +467,7 @@ __device__ __forceinline__ void NccWindowSumsFixed(
 	}
 }
 
+template <bool kU8>
 __device__ __forceinline__ void NccWindowSumsRuntime(
 	const int RADIUS, const int INCREMENT,
 	const cudaTextureObject_t ref_image, const cudaTextureObject_t src_image, const float *H, const int2 c,
@@ -459,9 +482,9 @@ __device__ __forceinline__ void NccWindowSumsRuntime(
 		float bilateral_weight_sum_row = 0.0f;
 		for (int j = -RADIUS; j <= RADIUS; j += INCREMENT) {
 			const int2 ref_pt = make_int2(c.x + i, c.y + j);
-			const float ref_pix = tex2D<float>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
+			const float ref_pix = FetchRef<kU8>(ref_image, ref_pt.x + 0.5f, ref_pt.y + 0.5f);
 			float2 src_pt = ComputeCorrespondingPoint(H, ref_pt);
-			const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+			const float src_pix = FetchSrc<kU8>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
 			float weight = 1.0f;
 			sum_ref_row += weight * ref_pix;
 			sum_ref_ref_row += weight * ref_pix * ref_pix;
@@ -479,17 +502,18 @@ __device__ __forceinline__ void NccWindowSumsRuntime(
 	}
 }
 
+template <bool kU8>
 __device__ __forceinline__ void NccWindowSums(
 	const int radius, const int increment,
 	const cudaTextureObject_t ref_image, const cudaTextureObject_t src_image, const float *H, const int2 c,
 	float &sum_ref, float &sum_ref_ref, float &sum_src, float &sum_src_src, float &sum_ref_src, float &bilateral_weight_sum
 ) {
 	if (radius == 5 && increment == 2) {
-		NccWindowSumsFixed<5, 2>(ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+		NccWindowSumsFixed<5, 2, kU8>(ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 	} else if (radius == 5 && increment == 5) {
-		NccWindowSumsFixed<5, 5>(ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+		NccWindowSumsFixed<5, 5, kU8>(ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 	} else {
-		NccWindowSumsRuntime(radius, increment, ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+		NccWindowSumsRuntime<kU8>(radius, increment, ref_image, src_image, H, c, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 	}
 }
 
@@ -499,6 +523,7 @@ __device__ short2 GetNeighbourPoint(const int2 p, const int index, const DataPas
 	return neighbour_pt;
 }
 
+template <bool kU8>
 __device__ float ComputeBilateralNCCNew(
 	const int2 p,
 	const int src_idx,
@@ -528,7 +553,7 @@ __device__ float ComputeBilateralNCCNew(
 	float cost = 0.0f;
 	if (weak_info[center] == WEAK) {
 		// for weak texture area use deformable ncc
-		const float ref_center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
+		const float ref_center_pix = FetchRef<kU8>(ref_image, p.x + 0.5f, p.y + 0.5f);
 		// the strong points
 		float center_cost = 0.0f;
 		float strong_cost = 0.0f;
@@ -558,10 +583,10 @@ __device__ float ComputeBilateralNCCNew(
 			float sum_src_src = 0.0f;
 			float sum_ref_src = 0.0f;
 			float bilateral_weight_sum = 0.0f;
-			const float ref_center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
+			const float ref_center_pix = FetchRef<kU8>(ref_image, p.x + 0.5f, p.y + 0.5f);
 			int radius = (k == 0 ? params->strong_radius : params->weak_radius);
 			int increment = (k == 0 ? params->strong_increment : params->weak_increment);
-			NccWindowSums(radius, increment, ref_image, src_image, H, make_int2(neighbour_pt.x, neighbour_pt.y), sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+			NccWindowSums<kU8>(radius, increment, ref_image, src_image, H, make_int2(neighbour_pt.x, neighbour_pt.y), sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 			const float inv_bilateral_weight_sum = 1.0f / bilateral_weight_sum;
 			sum_ref *= inv_bilateral_weight_sum;
 			sum_ref_ref *= inv_bilateral_weight_sum;
@@ -604,6 +629,7 @@ __device__ float ComputeBilateralNCCNew(
 	return cost;
 }
 
+template <bool kU8>
 __device__ float ComputeBilateralNCCOld(
 	const int2 p,
 	const int src_idx,
@@ -633,9 +659,9 @@ __device__ float ComputeBilateralNCCOld(
 		float sum_src_src = 0.0f;
 		float sum_ref_src = 0.0f;
 		float bilateral_weight_sum = 0.0f;
-		const float ref_center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
+		const float ref_center_pix = FetchRef<kU8>(ref_image, p.x + 0.5f, p.y + 0.5f);
 
-		NccWindowSums(radius, increment, ref_image, src_image, H, p, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
+		NccWindowSums<kU8>(radius, increment, ref_image, src_image, H, p, sum_ref, sum_ref_ref, sum_src, sum_src_src, sum_ref_src, bilateral_weight_sum);
 		const float inv_bilateral_weight_sum = 1.0f / bilateral_weight_sum;
 		sum_ref *= inv_bilateral_weight_sum;
 		sum_ref_ref *= inv_bilateral_weight_sum;
@@ -660,6 +686,7 @@ __device__ float ComputeBilateralNCCOld(
 	return cost;
 }
 
+template <bool kU8>
 __device__ float ComputeMultiViewInitialCostandSelectedViews(
 	const int2 p,
 	DataPassHelper *helper
@@ -677,7 +704,7 @@ __device__ float ComputeMultiViewInitialCostandSelectedViews(
 
 	for (int i = 1; i < params->num_images; ++i) {
 		float c = 0.0f;
-		c = ComputeBilateralNCCOld(p, i, plane_hypothesis, helper);
+		c = ComputeBilateralNCCOld<kU8>(p, i, plane_hypothesis, helper);
 		cost_vector[i - 1] = c;
 		cost_vector_copy[i - 1] = c;
 		cost_count++;
@@ -708,6 +735,7 @@ __device__ float ComputeMultiViewInitialCostandSelectedViews(
 	}
 }
 
+template <bool kU8>
 __device__ float ComputeMultiViewInitialCost(
 	const int2 p,
 	DataPassHelper *helper
@@ -723,7 +751,7 @@ __device__ float ComputeMultiViewInitialCost(
 
 	for (int i = 1; i < params->num_images; ++i) {
 		if (isSet(selected_views[center], i - 1)) {
-			float c = ComputeBilateralNCCOld(p, i, plane_hypothesis, helper);
+			float c = ComputeBilateralNCCOld<kU8>(p, i, plane_hypothesis, helper);
 			if (c < cost_max) {
 				cost_count++;
 				cost += c;
@@ -740,6 +768,7 @@ __device__ float ComputeMultiViewInitialCost(
 }
 
 
+template <bool kU8>
 __device__ void ComputeMultiViewCostVectorNew(
 	const int2 p, 
 	float4 plane_hypothesis,
@@ -748,10 +777,11 @@ __device__ void ComputeMultiViewCostVectorNew(
 	DataPassHelper *helper
 ) {
 	for (int i = 1; i < helper->params->num_images; ++i) {
-		cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, anchors, helper);
+		cost_vector[i - 1] = ComputeBilateralNCCNew<kU8>(p, i, plane_hypothesis, anchors, helper);
 	}
 }
 
+template <bool kU8>
 __device__ void ComputeMultiViewCostVectorOld(
 	const int2 p,
 	float4 plane_hypothesis,
@@ -759,13 +789,14 @@ __device__ void ComputeMultiViewCostVectorOld(
 	DataPassHelper *helper
 ) {
 	for (int i = 1; i < helper->params->num_images; ++i) {
-		cost_vector[i - 1] = ComputeBilateralNCCOld(p, i, plane_hypothesis, helper);
+		cost_vector[i - 1] = ComputeBilateralNCCOld<kU8>(p, i, plane_hypothesis, helper);
 	}
 }
 
 // Cost vectors for the calls whose costs are only used with a view weight > 0: views whose
 // bit in selected_views is clear are skipped and keep the caller's initial (finite) value,
 // which the callers multiply by a zero weight or never read.
+template <bool kU8>
 __device__ void ComputeMultiViewCostVectorNewSelected(
 	const int2 p,
 	float4 plane_hypothesis,
@@ -776,11 +807,12 @@ __device__ void ComputeMultiViewCostVectorNewSelected(
 ) {
 	for (int i = 1; i < helper->params->num_images; ++i) {
 		if (isSet(selected_views, i - 1)) {
-			cost_vector[i - 1] = ComputeBilateralNCCNew(p, i, plane_hypothesis, anchors, helper);
+			cost_vector[i - 1] = ComputeBilateralNCCNew<kU8>(p, i, plane_hypothesis, anchors, helper);
 		}
 	}
 }
 
+template <bool kU8>
 __device__ void ComputeMultiViewCostVectorOldSelected(
 	const int2 p,
 	float4 plane_hypothesis,
@@ -790,7 +822,7 @@ __device__ void ComputeMultiViewCostVectorOldSelected(
 ) {
 	for (int i = 1; i < helper->params->num_images; ++i) {
 		if (isSet(selected_views, i - 1)) {
-			cost_vector[i - 1] = ComputeBilateralNCCOld(p, i, plane_hypothesis, helper);
+			cost_vector[i - 1] = ComputeBilateralNCCOld<kU8>(p, i, plane_hypothesis, helper);
 		}
 	}
 }
@@ -932,6 +964,7 @@ __global__ void InitRandomStates(
 	rand_states[center] = state;
 }
 
+template <bool kU8>
 __global__ void RandomInitialization(
 	DataPassHelper *helper
 ) {
@@ -950,7 +983,7 @@ __global__ void RandomInitialization(
 
 	if (params->state == FIRST_INIT) {
 		plane_hypotheses[center] = GenerateRandomPlaneHypothesis(cameras[0], p, &rand_states[center], params->depth_min, params->depth_max);
-		costs[center] = ComputeMultiViewInitialCostandSelectedViews(p, helper);
+		costs[center] = ComputeMultiViewInitialCostandSelectedViews<kU8>(p, helper);
 	}
 	else {
 		float4 plane_hypothesis;
@@ -959,7 +992,7 @@ __global__ void RandomInitialization(
 		float depth = plane_hypothesis.w;
 		plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
 		plane_hypotheses[center] = plane_hypothesis;
-		costs[center] = ComputeMultiViewInitialCost(p, helper);
+		costs[center] = ComputeMultiViewInitialCost<kU8>(p, helper);
 	}
 }
 
@@ -978,6 +1011,7 @@ __device__ __forceinline__ void FillCostRowsWithoutHypothesis(float cost_array[8
 	}
 }
 
+template <bool kU8>
 __device__ void PlaneHypothesisRefinementStrong(
 	float4 *plane_hypothesis,
 	float *depth,
@@ -1015,7 +1049,7 @@ __device__ void PlaneHypothesisRefinementStrong(
 		float cost_vector[32];  // entries of views with weight 0 are neither written nor read
 		float4 temp_plane_hypothesis = normals[i];
 		temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
-		ComputeMultiViewCostVectorOldSelected(p, temp_plane_hypothesis, cost_vector, selected_views, helper);
+		ComputeMultiViewCostVectorOldSelected<kU8>(p, temp_plane_hypothesis, cost_vector, selected_views, helper);
 
 		float temp_cost = 0.0f;
 		for (int j = 0; j < params->num_images - 1; ++j) {
@@ -1034,6 +1068,7 @@ __device__ void PlaneHypothesisRefinementStrong(
 	}
 }
 
+template <bool kU8>
 __device__ void PlaneHypothesisRefinementWeak(
 	float4 *plane_hypothesis,
 	float *depth,
@@ -1060,7 +1095,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 			return;
 		}
 		float cost_vector[32];  // entries of views with weight 0 are neither written nor read
-		ComputeMultiViewCostVectorNewSelected(p, fit_plane_hypothesis, cost_vector, selected_views, anchors, helper);
+		ComputeMultiViewCostVectorNewSelected<kU8>(p, fit_plane_hypothesis, cost_vector, selected_views, anchors, helper);
 		float temp_cost = 0.0f;
 		for (int j = 0; j < params->num_images - 1; ++j) {
 			if (view_weights[j] > 0) {
@@ -1101,7 +1136,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 			float cost_vector[32];  // entries of views with weight 0 are neither written nor read
 			float4 temp_plane_hypothesis = normals[i];
 			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths[i], temp_plane_hypothesis);
-			ComputeMultiViewCostVectorNewSelected(p, temp_plane_hypothesis, cost_vector, selected_views, anchors, helper);
+			ComputeMultiViewCostVectorNewSelected<kU8>(p, temp_plane_hypothesis, cost_vector, selected_views, anchors, helper);
 
 			float temp_cost = 0.0f;
 			for (int j = 0; j < params->num_images - 1; ++j) {
@@ -1126,6 +1161,7 @@ __device__ void PlaneHypothesisRefinementWeak(
 	}
 }
 
+template <bool kU8>
 __device__ void CheckerboardPropagationStrong(
 	const int2 p,
 	const int iter,
@@ -1181,7 +1217,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		up_far = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[up_far], cost_array[1], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[up_far], cost_array[1], helper);
 	}
 
 	// dwon_far
@@ -1200,7 +1236,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		down_far = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[down_far], cost_array[3], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[down_far], cost_array[3], helper);
 	}
 
 	// left_far
@@ -1219,7 +1255,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		left_far = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[left_far], cost_array[5], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[left_far], cost_array[5], helper);
 	}
 
 	// right_far
@@ -1238,7 +1274,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		right_far = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[right_far], cost_array[7], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[right_far], cost_array[7], helper);
 	}
 
 	// up_near
@@ -1264,7 +1300,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		up_near = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[up_near], cost_array[0], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[up_near], cost_array[0], helper);
 	}
 
 	// down_near
@@ -1290,7 +1326,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		down_near = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[down_near], cost_array[2], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[down_near], cost_array[2], helper);
 	}
 
 	// left_near
@@ -1316,7 +1352,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		left_near = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[left_near], cost_array[4], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[left_near], cost_array[4], helper);
 	}
 
 	// right_near
@@ -1342,7 +1378,7 @@ __device__ void CheckerboardPropagationStrong(
 			}
 		}
 		right_near = costMinPoint;
-		ComputeMultiViewCostVectorOld(p, plane_hypotheses[right_near], cost_array[6], helper);
+		ComputeMultiViewCostVectorOld<kU8>(p, plane_hypotheses[right_near], cost_array[6], helper);
 	}
 
 	const int positions[8] = {up_near, up_far, down_near, down_far, left_near, left_far, right_near, right_far};
@@ -1433,7 +1469,7 @@ __device__ void CheckerboardPropagationStrong(
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
 	float cost_vector_now[32];  // entries of views with weight 0 are neither written nor read
-	ComputeMultiViewCostVectorOldSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
+	ComputeMultiViewCostVectorOldSelected<kU8>(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
 	float cost_now = 0.0f;
 
 	for (int i = 0; i < num_images - 1; ++i) {
@@ -1456,7 +1492,7 @@ __device__ void CheckerboardPropagationStrong(
 			selected_views[center] = temp_selected_views;
 		}
 	}
-	PlaneHypothesisRefinementStrong(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, p, helper);
+	PlaneHypothesisRefinementStrong<kU8>(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, p, helper);
 
 	if (params->state == REFINE_INIT) {
 		if (cost_now < costs[center] - 0.1) {
@@ -1470,6 +1506,7 @@ __device__ void CheckerboardPropagationStrong(
 	}
 }
 
+template <bool kU8>
 __device__ void CheckerboardPropagationWeak(
 	const int2 p,
 	const int iter,
@@ -1517,7 +1554,7 @@ __device__ void CheckerboardPropagationWeak(
 		positions[i] = neighbour_pt.x + neighbour_pt.y * width;
 		flag[i] = true;
 		num_valid_pixels++;
-		ComputeMultiViewCostVectorNew(p, plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width], cost_array[i], anchors, helper);
+		ComputeMultiViewCostVectorNew<kU8>(p, plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width], cost_array[i], anchors, helper);
 		new_plane_hypothesis[i] = plane_hypotheses[neighbour_pt.x + neighbour_pt.y * width];
 	}
 	FillCostRowsWithoutHypothesis(cost_array, flag, num_images - 1);
@@ -1618,7 +1655,7 @@ __device__ void CheckerboardPropagationWeak(
 	const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
 	float cost_vector_now[32];  // entries of views with weight 0 are neither written nor read
-	ComputeMultiViewCostVectorNewSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, anchors, helper);
+	ComputeMultiViewCostVectorNewSelected<kU8>(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, anchors, helper);
 	float cost_now = 0.0f;
 
 	for (int i = 0; i < num_images - 1; ++i) {
@@ -1646,7 +1683,7 @@ __device__ void CheckerboardPropagationWeak(
 			selected_views[center] = temp_selected_views;
 		}
 	}
-	PlaneHypothesisRefinementWeak(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, anchors, p, helper);
+	PlaneHypothesisRefinementWeak<kU8>(&plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], view_weights, weight_norm, temp_selected_views, anchors, p, helper);
 
 	if (params->state == REFINE_INIT) {
 		if (cost_now < costs[center] - 0.1) {
@@ -1661,7 +1698,7 @@ __device__ void CheckerboardPropagationWeak(
 
 	{// update cost with old method
 		cost_now = 0.0f;
-		ComputeMultiViewCostVectorOldSelected(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
+		ComputeMultiViewCostVectorOldSelected<kU8>(p, plane_hypotheses[center], cost_vector_now, temp_selected_views, helper);
 		for (int i = 0; i < num_images - 1; ++i) {
 			if (isSet(temp_selected_views, i)) {
 				cost_now += view_weights[i] * cost_vector_now[i];
@@ -1672,6 +1709,7 @@ __device__ void CheckerboardPropagationWeak(
 	}
 }
 
+template <bool kU8>
 __global__ void BlackPixelUpdateWeak(const int iter, DataPassHelper *helper)
 {
 	int2 p = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -1687,10 +1725,11 @@ __global__ void BlackPixelUpdateWeak(const int iter, DataPassHelper *helper)
 	}
 
 	if (helper->weak_info_cuda[p.x + p.y * helper->width] == WEAK) {
-		CheckerboardPropagationWeak(p, iter, helper);
+		CheckerboardPropagationWeak<kU8>(p, iter, helper);
 	}
 }
 
+template <bool kU8>
 __global__ void RedPixelUpdateWeak(const int iter, DataPassHelper *helper)
 {
 	int2 p = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -1705,10 +1744,11 @@ __global__ void RedPixelUpdateWeak(const int iter, DataPassHelper *helper)
 		return;
 	}
 	if (helper->weak_info_cuda[p.x + p.y * helper->width] == WEAK) {
-		CheckerboardPropagationWeak(p, iter, helper);
+		CheckerboardPropagationWeak<kU8>(p, iter, helper);
 	}
 }
 
+template <bool kU8>
 __global__ void BlackPixelUpdateStrong(const int iter, DataPassHelper *helper)
 {
 	int2 p = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -1726,9 +1766,10 @@ __global__ void BlackPixelUpdateStrong(const int iter, DataPassHelper *helper)
 		return;
 	}
 
-	CheckerboardPropagationStrong(p, iter, helper);
+	CheckerboardPropagationStrong<kU8>(p, iter, helper);
 }
 
+template <bool kU8>
 __global__ void RedPixelUpdateStrong(const int iter, DataPassHelper *helper)
 {
 	int2 p = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -1746,7 +1787,7 @@ __global__ void RedPixelUpdateStrong(const int iter, DataPassHelper *helper)
 		return;
 	}
 
-	CheckerboardPropagationStrong(p, iter, helper);
+	CheckerboardPropagationStrong<kU8>(p, iter, helper);
 }
 
 __global__ void GetDepthandNormal(
@@ -2218,6 +2259,7 @@ __global__ void RedPixelFilterStrong(DataPassHelper *helper)
  }
 
 
+template <bool kU8>
 __global__ void DepthToWeak(DataPassHelper *helper) {
 	const int2 point = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 	const int width = helper->width;
@@ -2234,7 +2276,7 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 		return;
 	}
 	const auto &image = helper->texture_objects_cuda[0].images[0];
-	const float center_pix = tex2D<float>(image, point.x + 0.5f, point.y + 0.5f);
+	const float center_pix = FetchRef<kU8>(image, point.x + 0.5f, point.y + 0.5f);
 
 	const Camera *cameras = helper->cameras_cuda;
 	const unsigned *selected_views = helper->selected_views_cuda;
@@ -2259,7 +2301,7 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 		if (isSet(selected_views[center], view_index)) {
 			float4 temp_plane_hypothesis = origin_plane_hypothesis;
 			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, origin_depth, temp_plane_hypothesis);
-			float temp_cost = ComputeBilateralNCCOld(point, src_index, temp_plane_hypothesis, helper);
+			float temp_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
 			if (helper->params->geom_consistency) {
 				temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
 			}
@@ -2302,7 +2344,7 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 			int view_index = src_index - 1;
 			float temp_cost = 0.0f;
  			if (isSet(selected_views[center], view_index)) {
-				temp_cost += ComputeBilateralNCCOld(point, src_index, temp_plane_hypothesis, helper);
+				temp_cost += ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
 				if (helper->params->geom_consistency) {
 					temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
 				}
@@ -2374,6 +2416,7 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 
 }
 
+template <bool kU8>
 __global__ void LocalRefine(DataPassHelper *helper) {
 	const int2 point = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 	const int width = helper->width;
@@ -2406,7 +2449,7 @@ __global__ void LocalRefine(DataPassHelper *helper) {
 		if (isSet(selected_views[center], view_index)) {
 			float4 temp_plane_hypothesis = origin_plane_hypothesis;
 			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, origin_depth, temp_plane_hypothesis);
-			float temp_cost = ComputeBilateralNCCOld(point, src_index, temp_plane_hypothesis, helper);
+			float temp_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
 			if (helper->params->geom_consistency) {
 				temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
 			}
@@ -2445,7 +2488,7 @@ __global__ void LocalRefine(DataPassHelper *helper) {
 		for (int src_index = 1; src_index < num_images; ++src_index) {
 			int view_index = src_index - 1;
 			if (isSet(selected_views[center], view_index)) {
-				temp_cost += (ComputeBilateralNCCOld(point, src_index, temp_plane_hypothesis, helper) * view_weight[view_index]);
+				temp_cost += (ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper) * view_weight[view_index]);
 				if (helper->params->geom_consistency) {
 					temp_cost += (helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper) * view_weight[view_index]);
 				}
@@ -2722,6 +2765,8 @@ void APD::RunPatchMatch() {
 	block_size_half.z = 1;
 
 	CUDA_SAFE_CALL(cudaMemcpyToSymbol(c_cameras, &cameras[0], sizeof(Camera) * num_images));
+	// the texel type of this pass's image textures (CudaSpaceInitialization)
+	const bool images_u8 = ImagesAreU8();
 
 	{
 		BENCH_PHASE("patchmatch.init");
@@ -2790,7 +2835,11 @@ void APD::RunPatchMatch() {
 		std::cout << "Generate neighbours done\n";
 		{
 			BENCH_NVTX_RANGE("k %s", "RandomInitialization");
-			RandomInitialization << <grid_size_full, block_size_full >> > (helper_cuda);
+			if (images_u8) {
+				RandomInitialization<true> << <grid_size_full, block_size_full >> > (helper_cuda);
+			} else {
+				RandomInitialization<false> << <grid_size_full, block_size_full >> > (helper_cuda);
+			}
 			CUDA_SAFE_CALL(cudaDeviceSynchronize());
 		}
 	}
@@ -2800,12 +2849,20 @@ void APD::RunPatchMatch() {
 			BENCH_PHASE("patchmatch.propagate", "iter=%d part=strong", i);
 			{
 				BENCH_NVTX_RANGE("k %s iter=%d", "BlackPixelUpdateStrong", i);
-				BlackPixelUpdateStrong << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				if (images_u8) {
+					BlackPixelUpdateStrong<true> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				} else {
+					BlackPixelUpdateStrong<false> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				}
 				CUDA_SAFE_CALL(cudaDeviceSynchronize());
 			}
 			{
 				BENCH_NVTX_RANGE("k %s iter=%d", "RedPixelUpdateStrong", i);
-				RedPixelUpdateStrong << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				if (images_u8) {
+					RedPixelUpdateStrong<true> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				} else {
+					RedPixelUpdateStrong<false> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				}
 				CUDA_SAFE_CALL(cudaDeviceSynchronize());
 			}
 		}
@@ -2823,12 +2880,20 @@ void APD::RunPatchMatch() {
 			BENCH_PHASE("patchmatch.propagate", "iter=%d part=weak", i);
 			{
 				BENCH_NVTX_RANGE("k %s iter=%d", "BlackPixelUpdateWeak", i);
-				BlackPixelUpdateWeak << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				if (images_u8) {
+					BlackPixelUpdateWeak<true> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				} else {
+					BlackPixelUpdateWeak<false> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				}
 				CUDA_SAFE_CALL(cudaDeviceSynchronize());
 			}
 			{
 				BENCH_NVTX_RANGE("k %s iter=%d", "RedPixelUpdateWeak", i);
-				RedPixelUpdateWeak << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				if (images_u8) {
+					RedPixelUpdateWeak<true> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				} else {
+					RedPixelUpdateWeak<false> << <grid_size_half, block_size_half >> > (i, helper_cuda);
+				}
 				CUDA_SAFE_CALL(cudaDeviceSynchronize());
 			}
 		}
@@ -2856,13 +2921,21 @@ void APD::RunPatchMatch() {
 
 		{
 			BENCH_NVTX_RANGE("k %s", "DepthToWeak");
-			DepthToWeak << <grid_size_full, block_size_full >> > (helper_cuda);
+			if (images_u8) {
+				DepthToWeak<true> << <grid_size_full, block_size_full >> > (helper_cuda);
+			} else {
+				DepthToWeak<false> << <grid_size_full, block_size_full >> > (helper_cuda);
+			}
 			CUDA_SAFE_CALL(cudaDeviceSynchronize());
 		}
 
 		{
 			BENCH_NVTX_RANGE("k %s", "LocalRefine");
-			LocalRefine << <grid_size_full, block_size_full >> > (helper_cuda);
+			if (images_u8) {
+				LocalRefine<true> << <grid_size_full, block_size_full >> > (helper_cuda);
+			} else {
+				LocalRefine<false> << <grid_size_full, block_size_full >> > (helper_cuda);
+			}
 			CUDA_SAFE_CALL(cudaDeviceSynchronize());
 		}
 	#ifdef DEBUG_COST_LINE
