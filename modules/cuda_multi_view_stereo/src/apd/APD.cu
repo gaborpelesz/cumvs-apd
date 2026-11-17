@@ -2330,6 +2330,12 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 	float p_costs[p_costs_size];
 	int increment = 1;
 
+	// LocalRefine's search (its samples p_disp = -5..5 are sweep samples 25..35), in its own
+	// summation order: a second accumulator, unclamped.
+	const int refine_radius = 5;
+	float refine_min_cost = 2.0f;
+	float refine_best_depth = origin_depth;
+
 	for (int p_disp = -radius * increment; p_disp <= radius * increment; p_disp += increment) {
 
 		float p_depth = cameras[0].K[0] * base_line / (disp + p_disp);
@@ -2337,22 +2343,46 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 			p_costs[p_disp + radius] = 2.0f;
 			continue;
 		}
+		const bool refine_sample = (p_disp >= -refine_radius && p_disp <= refine_radius);
 		float4 temp_plane_hypothesis = origin_plane_hypothesis;
 		temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, p_depth, temp_plane_hypothesis);
 		float p_cost = 0.0f;
+		float refine_cost = 0.0f;
 		for (int src_index = 1; src_index < num_images; ++src_index) {
 			int view_index = src_index - 1;
 			float temp_cost = 0.0f;
  			if (isSet(selected_views[center], view_index)) {
-				temp_cost += ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
+				const float ncc_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
+				temp_cost += ncc_cost;
+				float geom_cost = 0.0f;
 				if (helper->params->geom_consistency) {
-					temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
+					geom_cost = ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
+					temp_cost += helper->params->geom_factor * geom_cost;
 				}
 				p_cost += (temp_cost * view_weight[view_index]);
+				if (refine_sample) {
+					refine_cost += (ncc_cost * view_weight[view_index]);
+					if (helper->params->geom_consistency) {
+						refine_cost += (helper->params->geom_factor * geom_cost * view_weight[view_index]);
+					}
+				}
 			}
 		}
 		p_cost /= weight_normal;
 		p_costs[p_disp + radius] = MIN(2.0f, p_cost);
+		if (refine_sample) {
+			refine_cost /= weight_normal;
+			if (refine_cost < refine_min_cost) {
+				refine_min_cost = refine_cost;
+				refine_best_depth = p_depth;
+			}
+		}
+	}
+	// LocalRefine's update for this pixel. It changes only the depth of the plane, which the
+	// classification below does not read. LocalRefine returns without a change when the weights
+	// sum to 0.
+	if (weight_normal != 0 && cost_now - refine_min_cost > 0.1) {
+		helper->plane_hypotheses_cuda[center].w = refine_best_depth;
 	}
 #ifdef DEBUG_COST_LINE
 	{
@@ -2422,6 +2452,13 @@ __global__ void LocalRefine(DataPassHelper *helper) {
 	const int width = helper->width;
 	const int height = helper->height;
 	if (point.x >= width || point.y >= height) {
+		return;
+	}
+
+	// DepthToWeak refines every pixel it sweeps; the other pixels inside the margin return
+	// here before any change too (zero depth or no selected view), so only the margin is left.
+	const int min_margin = 6;
+	if (!(point.x < min_margin || point.y < min_margin || point.x >= width - min_margin || point.y >= height - min_margin)) {
 		return;
 	}
 
