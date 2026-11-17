@@ -2311,13 +2311,16 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 	for (int src_index = 1; src_index < num_images; ++src_index) {
 		int view_index = src_index - 1;
 		if (isSet(selected_views[center], view_index)) {
-			float4 temp_plane_hypothesis = origin_plane_hypothesis;
-			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, origin_depth, temp_plane_hypothesis);
-			float temp_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
-			if (helper->params->geom_consistency) {
-				temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
+			// a view of weight 0 adds +0 to cost_now; it still counts in the baseline
+			if (ViewWeightByte(view_weight_lo, view_weight_hi, view_index) != 0) {
+				float4 temp_plane_hypothesis = origin_plane_hypothesis;
+				temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, origin_depth, temp_plane_hypothesis);
+				float temp_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
+				if (helper->params->geom_consistency) {
+					temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
+				}
+				cost_now += (temp_cost * ViewWeightByte(view_weight_lo, view_weight_hi, view_index));
 			}
-			cost_now += (temp_cost * ViewWeightByte(view_weight_lo, view_weight_hi, view_index));
 			weight_normal += ViewWeightByte(view_weight_lo, view_weight_hi, view_index);
 			float c_dist[3];
 			c_dist[0] = cameras[0].c[0] - cameras[src_index].c[0];
@@ -2370,7 +2373,7 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 		for (int src_index = 1; src_index < num_images; ++src_index) {
 			int view_index = src_index - 1;
 			float temp_cost = 0.0f;
- 			if (isSet(selected_views[center], view_index)) {
+ 			if (isSet(selected_views[center], view_index) && ViewWeightByte(view_weight_lo, view_weight_hi, view_index) != 0) {
 				const float ncc_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
 				temp_cost += ncc_cost;
 				float geom_cost = 0.0f;
@@ -2503,13 +2506,15 @@ __global__ void LocalRefine(DataPassHelper *helper) {
 	for (int src_index = 1; src_index < num_images; ++src_index) {
 		int view_index = src_index - 1;
 		if (isSet(selected_views[center], view_index)) {
-			float4 temp_plane_hypothesis = origin_plane_hypothesis;
-			temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, origin_depth, temp_plane_hypothesis);
-			float temp_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
-			if (helper->params->geom_consistency) {
-				temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
+			if (view_weight[view_index] != 0) {
+				float4 temp_plane_hypothesis = origin_plane_hypothesis;
+				temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], point, origin_depth, temp_plane_hypothesis);
+				float temp_cost = ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper);
+				if (helper->params->geom_consistency) {
+					temp_cost += helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper);
+				}
+				cost_now += (temp_cost * view_weight[view_index]);
 			}
-			cost_now += (temp_cost * view_weight[view_index]);
 			weight_normal += view_weight[view_index];
 			float c_dist[3];
 			c_dist[0] = cameras[0].c[0] - cameras[src_index].c[0];
@@ -2543,7 +2548,7 @@ __global__ void LocalRefine(DataPassHelper *helper) {
 		float temp_cost = 0.0f;
 		for (int src_index = 1; src_index < num_images; ++src_index) {
 			int view_index = src_index - 1;
-			if (isSet(selected_views[center], view_index)) {
+			if (isSet(selected_views[center], view_index) && view_weight[view_index] != 0) {
 				temp_cost += (ComputeBilateralNCCOld<kU8>(point, src_index, temp_plane_hypothesis, helper) * view_weight[view_index]);
 				if (helper->params->geom_consistency) {
 					temp_cost += (helper->params->geom_factor * ComputeGeomConsistencyCost(point, src_index, temp_plane_hypothesis, helper) * view_weight[view_index]);
