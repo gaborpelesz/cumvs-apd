@@ -2336,7 +2336,14 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 	float refine_min_cost = 2.0f;
 	float refine_best_depth = origin_depth;
 
-	for (int p_disp = -radius * increment; p_disp <= radius * increment; p_disp += increment) {
+	// Samples 0 and 60 are read by nothing (the valley analysis reads 1..59); they are computed
+	// only for the profile dump.
+#ifdef DEBUG_COST_LINE
+	const int sweep_skip = 0;
+#else
+	const int sweep_skip = 1;
+#endif // DEBUG_COST_LINE
+	for (int p_disp = (-radius + sweep_skip) * increment; p_disp <= (radius - sweep_skip) * increment; p_disp += increment) {
 
 		float p_depth = cameras[0].K[0] * base_line / (disp + p_disp);
 		if (p_depth < helper->params->depth_min || p_depth > helper->params->depth_max) {
