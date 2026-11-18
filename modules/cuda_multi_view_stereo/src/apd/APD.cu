@@ -2335,6 +2335,13 @@ __global__ void DepthToWeak(DataPassHelper *helper) {
 		helper->weak_info_cuda[center] = UNKNOWN;
 		return;
 	}
+	// Selected views whose weights all are 0: every sample's cost would be 0 / 0, which the
+	// clamp to 2.0 turns into a flat profile without a valley, labelled WEAK; LocalRefine leaves
+	// such a pixel unchanged. Set that label without the division.
+	if (weight_normal == 0.0f) {
+		helper->weak_info_cuda[center] = WEAK;
+		return;
+	}
 
 	cost_now /= weight_normal;
 	base_line /= valid_neighbour;
