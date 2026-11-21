@@ -787,7 +787,9 @@ void APD::CudaSpaceInitialization() {
 	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)(&column_nearest_strong), length * sizeof(signed char))); }
 	// move neighbour map to gpu
 	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)(&neigbours_map_cuda), length * sizeof(int))); }
-	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice)); }
+	// without APD (round 0) the map is never filled and stays empty: APD-MVS's copy from its null
+	// data failed (invalid argument, unchecked) and left the buffer as allocated, so it is skipped
+	{ APD_REGION("up.copy"); if (!neighbours_map_host.empty()) CUDA_SAFE_CALL(cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice)); }
 	// malloc memory for deformable ncc
 	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void **)(&neighbours_cuda), weak_count * NEIGHBOUR_NUM * sizeof(short2))); }
 	// move param to gpu
