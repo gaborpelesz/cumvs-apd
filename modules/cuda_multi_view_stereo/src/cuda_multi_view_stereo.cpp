@@ -589,13 +589,14 @@ public:
 		const int nimages = static_cast<int>(images.size());
 		const auto activeViewIndices = getActiveViewIndices(viewIdSets);
 
-		// APD-MVS requires one image size (its CheckImages)
-		const Size imageSize = images[*activeViewIndices.begin()].size();
+		// APD-MVS requires one image size (its CheckImages). Its converter (colmap2mvsnet.py)
+		// zero-pads every image at the bottom and right to the largest width and height and keeps
+		// K; the same is done here, after the decode and any rescale, to the largest active size.
+		Size paddedSize(0, 0);
 		for (const int i : activeViewIndices)
 		{
-			if (images[i].size() != imageSize)
-				CV_Error(Error::StsBadSize, cv::format("APD_MVS needs all images to have the same size: image %d is %dx%d, image %d is %dx%d",
-					i, images[i].cols, images[i].rows, *activeViewIndices.begin(), imageSize.width, imageSize.height));
+			paddedSize.width = std::max(paddedSize.width, images[i].cols);
+			paddedSize.height = std::max(paddedSize.height, images[i].rows);
 		}
 
 		apd::SceneInput input;
@@ -611,8 +612,12 @@ public:
 			BENCH_PHASE("input_load");
 			for (const int i : activeViewIndices)
 			{
-				input.color_images[i] = images[i];
-				convertToGray(images[i], input.gray_images[i]);
+				if (images[i].size() == paddedSize)
+					input.color_images[i] = images[i];
+				else
+					copyMakeBorder(images[i], input.color_images[i], 0, paddedSize.height - images[i].rows,
+						0, paddedSize.width - images[i].cols, BORDER_CONSTANT, Scalar::all(0));
+				convertToGray(input.color_images[i], input.gray_images[i]);
 			}
 		}
 
