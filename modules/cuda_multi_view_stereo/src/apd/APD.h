@@ -100,6 +100,9 @@ private:
 	// The image textures are 8-bit at native scale (scale_size 1), where the images are the
 	// original 8-bit grey values; resized scales keep float textures.
 	bool ImagesAreU8() const { return problem.scale_size == 1; }
+	// Frees device copies of views outside this pass when the device cannot otherwise hold
+	// this pass's missing copies and buffers (CudaSpaceInitialization).
+	void MakeDeviceRoom(bool images_u8);
 	void GenerateWeakFromImage();
 
 	int num_images;

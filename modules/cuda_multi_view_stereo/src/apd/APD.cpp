@@ -660,6 +660,149 @@ void APD::InputInitialization() {
 	// =================================================
 }
 
+// ---- device copies of the views: bounded by the free device memory ----
+
+// Device bytes of a pass's own buffers per pixel (CudaSpaceInitialization, "up.buffers"):
+// costs, curand states, selected views, view weights, two plane buffers, weak info, weak
+// reliable, nearest strong points (short2 + signed char), neighbour map.
+static constexpr size_t kPassBytesPerPixel = sizeof(float) + sizeof(curandState) + sizeof(unsigned int) +
+	MAX_IMAGES * sizeof(uchar) + 2 * sizeof(float4) + 2 * sizeof(uchar) + sizeof(short2) + sizeof(signed char) + sizeof(int);
+// Kept free on top of the pass's arrays and buffers: allocation rounding of the pass's ~20
+// allocations, the skip-ahead tables' growth (33 MB at 6220 x 4141) and the driver's own
+// allocations at a kernel's first launch.
+static constexpr size_t kDeviceReserve = size_t(384) << 20;
+
+// Device bytes of an array of this shape: measured when the first one was allocated, else
+// the texel bytes rounded up to 2 MiB.
+static size_t ArrayFootprint(const Scene &scene, int width, int height, int texel_bytes)
+{
+	const auto it = scene.array_footprint.find(std::make_tuple(width, height, texel_bytes));
+	if (it != scene.array_footprint.end()) {
+		return it->second;
+	}
+	const size_t granule = size_t(2) << 20;
+	return ((size_t)width * height * texel_bytes + granule - 1) / granule * granule;
+}
+
+// cudaMallocArray of a view's image or depth copy; the first array of each shape records the
+// device bytes it took (at least its texel bytes).
+static void MallocArrayMeasured(Scene &scene, cudaArray **array, const cudaChannelFormatDesc &desc, int width, int height)
+{
+	const int texel_bytes = (desc.x + desc.y + desc.z + desc.w) / 8;
+	const auto key = std::make_tuple(width, height, texel_bytes);
+	const bool measure = scene.array_footprint.find(key) == scene.array_footprint.end();
+	size_t free_before = 0, free_after = 0, total = 0;
+	if (measure) {
+		CUDA_SAFE_CALL(cudaMemGetInfo(&free_before, &total));
+	}
+	CUDA_SAFE_CALL(cudaMallocArray(array, &desc, width, height));
+	if (measure) {
+		CUDA_SAFE_CALL(cudaMemGetInfo(&free_after, &total));
+		const size_t nominal = (size_t)width * height * texel_bytes;
+		const size_t used = free_before > free_after ? free_before - free_after : 0;
+		scene.array_footprint[key] = std::max(nominal, used);
+	}
+}
+
+void APD::MakeDeviceRoom(bool images_u8)
+{
+	Scene &scene = *problem.scene;
+	const size_t nviews = scene.images.size();
+	scene.image_last_use.resize(nviews, 0);
+	scene.depth_last_use.resize(nviews, 0);
+	if (params_host.geom_consistency) {
+		scene.depth_arrays.resize(nviews);
+	}
+	const unsigned long long now = ++scene.cache_clock;
+	const int image_texel = images_u8 ? 1 : 4;
+
+	// bytes this pass still has to allocate: its views' missing copies and its own buffers
+	std::vector<char> in_pass(nviews, 0);
+	size_t missing = 0;
+	for (int i = 0; i < num_images; ++i) {
+		const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
+		in_pass[view] = 1;
+		if (scene.image_arrays[view] == nullptr) {
+			missing += ArrayFootprint(scene, width, height, image_texel);
+		}
+		if (params_host.geom_consistency) {
+			const Scene::DepthArray &cached = scene.depth_arrays[view];
+			if (cached.array == nullptr || cached.width != width || cached.height != height) {
+				missing += ArrayFootprint(scene, width, height, 4);
+			}
+		}
+	}
+	const size_t length = (size_t)width * height;
+	const size_t need = missing + length * kPassBytesPerPixel + (size_t)weak_count * NEIGHBOUR_NUM * sizeof(short2) + kDeviceReserve;
+	size_t free_bytes = 0, total_bytes = 0;
+	CUDA_SAFE_CALL(cudaMemGetInfo(&free_bytes, &total_bytes));
+
+	if (need > free_bytes) {
+		// Free copies of views outside this pass: first depth copies that are replaced on their
+		// next use anyway (other size, or the view's depth has changed since the upload), then
+		// the least recently used copies. Each is uploaded again, with the same values, by the
+		// next pass that uses its view.
+		struct Candidate {
+			int order;
+			unsigned long long last_use;
+			int view;
+			int depth;
+		};
+		std::vector<Candidate> candidates;
+		for (int view = 0; view < (int)nviews; ++view) {
+			if (in_pass[view]) {
+				continue;
+			}
+			if (view < (int)scene.depth_arrays.size() && scene.depth_arrays[view].array != nullptr) {
+				const Scene::DepthArray &cached = scene.depth_arrays[view];
+				const bool other_size = cached.width != width || cached.height != height;
+				const bool replaced = cached.version != scene.depth_versions[view];
+				candidates.push_back({ other_size ? 0 : (replaced ? 1 : 2), scene.depth_last_use[view], view, 1 });
+			}
+			if (scene.image_arrays[view] != nullptr) {
+				candidates.push_back({ 2, scene.image_last_use[view], view, 0 });
+			}
+		}
+		std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+			return std::tie(a.order, a.last_use, a.view, a.depth) < std::tie(b.order, b.last_use, b.view, b.depth);
+		});
+		size_t freed = 0;
+		int freed_images = 0, freed_depths = 0;
+		for (const Candidate &candidate : candidates) {
+			if (need <= free_bytes + freed) {
+				break;
+			}
+			if (candidate.depth) {
+				Scene::DepthArray &cached = scene.depth_arrays[candidate.view];
+				freed += ArrayFootprint(scene, cached.width, cached.height, 4);
+				cudaFreeArray(cached.array);
+				cached = Scene::DepthArray();
+				freed_depths++;
+			}
+			else {
+				freed += ArrayFootprint(scene, width, height, image_texel);
+				cudaFreeArray(scene.image_arrays[candidate.view]);
+				scene.image_arrays[candidate.view] = nullptr;
+				freed_images++;
+			}
+		}
+		scene.freed_image_arrays += freed_images;
+		scene.freed_depth_arrays += freed_depths;
+		scene.freed_bytes += freed;
+		scene.passes_with_freeing += (freed_images + freed_depths) > 0;
+		std::cout << "Device memory: pass needs " << (need >> 20) << " MiB, " << (free_bytes >> 20) << " MiB free; freed "
+			<< freed_images << " image and " << freed_depths << " depth copies of other views (" << (freed >> 20) << " MiB)"
+			<< (need > free_bytes + freed ? ", still short" : "") << std::endl;
+	}
+	for (int i = 0; i < num_images; ++i) {
+		const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
+		scene.image_last_use[view] = now;
+		if (params_host.geom_consistency) {
+			scene.depth_last_use[view] = now;
+		}
+	}
+}
+
 void APD::CudaSpaceInitialization() {
 	// =================================================
 	// move images to gpu
@@ -676,6 +819,7 @@ void APD::CudaSpaceInitialization() {
 	// native scale: 8-bit arrays filled from the 8-bit scene image (CUMVS's 8-bit image textures);
 	// the kernels fetch through FetchRef / FetchSrc<true>
 	const bool images_u8 = ImagesAreU8();
+	MakeDeviceRoom(images_u8);
 	for (int i = 0; i < num_images; ++i) {
 		const int view = (i == 0) ? problem.ref_image_id : problem.src_image_ids[i - 1];
 		cudaArray *&cached = scene.image_arrays[view];
@@ -683,11 +827,11 @@ void APD::CudaSpaceInitialization() {
 			if (images_u8) {
 				const cv::Mat &image_u8 = scene.images[view];
 				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(8, 0, 0, 0, cudaChannelFormatKindUnsigned);
-				{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMallocArray(&cached, &channelDesc, width, height)); }
+				{ APD_REGION("up.alloc"); MallocArrayMeasured(scene, &cached, channelDesc, width, height); }
 				{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy2DToArray(cached, 0, 0, image_u8.ptr<uchar>(), image_u8.step[0], width * sizeof(uchar), height, cudaMemcpyHostToDevice)); }
 			} else {
 				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-				{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMallocArray(&cached, &channelDesc, width, height)); }
+				{ APD_REGION("up.alloc"); MallocArrayMeasured(scene, &cached, channelDesc, width, height); }
 				{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy2DToArray(cached, 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice)); }
 			}
 		}
@@ -728,7 +872,7 @@ void APD::CudaSpaceInitialization() {
 			}
 			if (cached.array == nullptr) {
 				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-				{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMallocArray(&cached.array, &channelDesc, width, height)); }
+				{ APD_REGION("up.alloc"); MallocArrayMeasured(scene, &cached.array, channelDesc, width, height); }
 				cached.width = width;
 				cached.height = height;
 				cached.version = -1;

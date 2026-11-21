@@ -28,6 +28,7 @@
 #include <cstdarg>
 #include <random>
 #include <unordered_map>
+#include <tuple>
 
 #include <filesystem>
 
@@ -130,6 +131,15 @@ struct Scene {
 	};
 	std::vector<int> depth_versions;      // per view, bumped when depths[i] is stored
 	std::vector<DepthArray> depth_arrays; // per view
+	// Bounds of the device copies (APD::MakeDeviceRoom). They stay on the device while it can
+	// hold them next to a pass's buffers; otherwise copies of views the pass does not use are
+	// freed and uploaded again, with the same values, when a later pass uses them.
+	unsigned long long cache_clock = 0;   // passes so far
+	std::vector<unsigned long long> image_last_use; // per view, cache_clock of the last pass using it
+	std::vector<unsigned long long> depth_last_use; // per view, idem for its depth
+	std::map<std::tuple<int, int, int>, size_t> array_footprint; // (width, height, texel bytes) -> device bytes, measured once
+	size_t freed_image_arrays = 0, freed_depth_arrays = 0, freed_bytes = 0;
+	int passes_with_freeing = 0;
 	// Frees the device copies and the page-locked buffer (APD.cpp).
 	void ReleaseDeviceCache();
 	void ReleaseImageArrays();

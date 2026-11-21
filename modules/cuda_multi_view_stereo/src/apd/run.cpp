@@ -300,6 +300,9 @@ void Reconstruct(const SceneInput &input, std::vector<cv::Vec3f> &points, std::v
 	}
 	{
 		// the device copies and the page-locked plane buffer are not needed by the fusion
+		std::cout << "Device copies freed for room: " << scene.freed_image_arrays << " image and " << scene.freed_depth_arrays
+			<< " depth copies (" << (scene.freed_bytes >> 20) << " MiB) in " << scene.passes_with_freeing << " of "
+			<< scene.cache_clock << " passes" << std::endl;
 		APD_REGION("cache.free");
 		scene.ReleaseDeviceCache();
 	}
