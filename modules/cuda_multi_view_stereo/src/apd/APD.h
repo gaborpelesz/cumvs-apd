@@ -13,11 +13,14 @@
 
 namespace apd {
 
-#define CUDA_SAFE_CALL(error) CudaSafeCall(error, __FILE__, __LINE__)
+// Every CUDA call whose failure would otherwise go unnoticed. An allocation failure prints
+// "CUDA error: out of memory" with the failed call, so that a device out-of-memory is reported
+// as such (and not as a later illegal address, or a silent texture of zeros).
+#define CUDA_SAFE_CALL(call) CudaSafeCall((call), #call, __FILE__, __LINE__)
 #define CUDA_CHECK_ERROR() CudaCheckError(__FILE__, __LINE__)
 #define M_PI 3.14159265358979323846
 
-void CudaSafeCall(const cudaError_t error, const std::string& file, const int line);
+void CudaSafeCall(const cudaError_t error, const char* call, const std::string& file, const int line);
 
 void CudaCheckError(const char* file, const int line);
 

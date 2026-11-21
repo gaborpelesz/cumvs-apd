@@ -325,14 +325,33 @@ std::string StringPrintf(const char* format, ...) {
 	return result;
 }
 
-void CudaSafeCall(const cudaError_t error, const std::string& file,
+void CudaSafeCall(const cudaError_t error, const char* call, const std::string& file,
 	const int line) {
-	if (error != cudaSuccess) {
-		std::cerr << StringPrintf("%s in %s at line %i", cudaGetErrorString(error),
-			file.c_str(), line)
-			<< std::endl;
+	if (error == cudaSuccess) {
+		return;
+	}
+	if (error == cudaErrorMemoryAllocation) {
+		if (std::strncmp(call, "cudaHostAlloc", 13) == 0) {
+			// page-locked host memory, not device memory
+			std::cerr << StringPrintf("cannot allocate memory: page-locked host allocation failed (cudaErrorMemoryAllocation) in %s in %s at line %i",
+				call, file.c_str(), line)
+				<< std::endl;
+		}
+		else {
+			size_t free_bytes = 0, total_bytes = 0;
+			cudaMemGetInfo(&free_bytes, &total_bytes);
+			std::cerr << StringPrintf("CUDA error: out of memory (cudaErrorMemoryAllocation) in %s in %s at line %i; device memory free %zu MiB of %zu MiB",
+				call, file.c_str(), line, free_bytes >> 20, total_bytes >> 20)
+				<< std::endl;
+		}
 		exit(EXIT_FAILURE);
 	}
+	// not an allocation failure: the call is not printed, so that the message cannot read as
+	// one (an earlier kernel's error is reported by whichever call comes next)
+	std::cerr << StringPrintf("%s (%s) in %s at line %i", cudaGetErrorString(error), cudaGetErrorName(error),
+		file.c_str(), line)
+		<< std::endl;
+	exit(EXIT_FAILURE);
 }
 
 void CudaCheckError(const char* file, const int line) {
@@ -664,12 +683,12 @@ void APD::CudaSpaceInitialization() {
 			if (images_u8) {
 				const cv::Mat &image_u8 = scene.images[view];
 				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(8, 0, 0, 0, cudaChannelFormatKindUnsigned);
-				{ APD_REGION("up.alloc"); cudaMallocArray(&cached, &channelDesc, width, height); }
-				{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached, 0, 0, image_u8.ptr<uchar>(), image_u8.step[0], width * sizeof(uchar), height, cudaMemcpyHostToDevice); }
+				{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMallocArray(&cached, &channelDesc, width, height)); }
+				{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy2DToArray(cached, 0, 0, image_u8.ptr<uchar>(), image_u8.step[0], width * sizeof(uchar), height, cudaMemcpyHostToDevice)); }
 			} else {
 				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-				{ APD_REGION("up.alloc"); cudaMallocArray(&cached, &channelDesc, width, height); }
-				{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached, 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+				{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMallocArray(&cached, &channelDesc, width, height)); }
+				{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy2DToArray(cached, 0, 0, images[i].ptr<float>(), images[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice)); }
 			}
 		}
 		cuArray[i] = cached;
@@ -686,10 +705,10 @@ void APD::CudaSpaceInitialization() {
 		// the 8-bit reference is read as its stored integer
 		texDesc.readMode = (images_u8 && i != 0) ? cudaReadModeNormalizedFloat : cudaReadModeElementType;
 		texDesc.normalizedCoords = 0;
-		{ APD_REGION("up.texobj"); cudaCreateTextureObject(&(texture_objects_host.images[i]), &resDesc, &texDesc, NULL); }
+		{ APD_REGION("up.texobj"); CUDA_SAFE_CALL(cudaCreateTextureObject(&(texture_objects_host.images[i]), &resDesc, &texDesc, NULL)); }
 	}
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&texture_objects_cuda, sizeof(cudaTextureObjects)); }
-	{ APD_REGION("up.copy"); cudaMemcpy(texture_objects_cuda, &texture_objects_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&texture_objects_cuda, sizeof(cudaTextureObjects))); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(texture_objects_cuda, &texture_objects_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice)); }
 	APD_REGION_END(region_images);
 	// may move depths to gpu
 	APD_REGION_BEGIN(region_depths, "up.depths");
@@ -709,13 +728,13 @@ void APD::CudaSpaceInitialization() {
 			}
 			if (cached.array == nullptr) {
 				cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-				{ APD_REGION("up.alloc"); cudaMallocArray(&cached.array, &channelDesc, width, height); }
+				{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMallocArray(&cached.array, &channelDesc, width, height)); }
 				cached.width = width;
 				cached.height = height;
 				cached.version = -1;
 			}
 			if (cached.version != scene.depth_versions[view]) {
-				{ APD_REGION("up.copy"); cudaMemcpy2DToArray(cached.array, 0, 0, depths[i].ptr<float>(), depths[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice); }
+				{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy2DToArray(cached.array, 0, 0, depths[i].ptr<float>(), depths[i].step[0], width * sizeof(float), height, cudaMemcpyHostToDevice)); }
 				cached.version = scene.depth_versions[view];
 			}
 			cuDepthArray[i] = cached.array;
@@ -730,54 +749,54 @@ void APD::CudaSpaceInitialization() {
 			texDesc.filterMode = cudaFilterModePoint;  // depths: fetched only at texel centres, (int)x + 0.5
 			texDesc.readMode = cudaReadModeElementType;
 			texDesc.normalizedCoords = 0;
-			{ APD_REGION("up.texobj"); cudaCreateTextureObject(&(texture_depths_host.images[i]), &resDesc, &texDesc, NULL); }
+			{ APD_REGION("up.texobj"); CUDA_SAFE_CALL(cudaCreateTextureObject(&(texture_depths_host.images[i]), &resDesc, &texDesc, NULL)); }
 		}
-		{ APD_REGION("up.alloc"); cudaMalloc((void**)&texture_depths_cuda, sizeof(cudaTextureObjects)); }
-		{ APD_REGION("up.copy"); cudaMemcpy(texture_depths_cuda, &texture_depths_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice); }
+		{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&texture_depths_cuda, sizeof(cudaTextureObjects))); }
+		{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(texture_depths_cuda, &texture_depths_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice)); }
 	}
 	APD_REGION_END(region_depths);
 	// =================================================
 	APD_REGION_BEGIN(region_buffers, "up.buffers");
 	// move camera to gpu
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&cameras_cuda, sizeof(Camera) * (num_images)); }
-	{ APD_REGION("up.copy"); cudaMemcpy(cameras_cuda, &cameras[0], sizeof(Camera) * (num_images), cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&cameras_cuda, sizeof(Camera) * (num_images))); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(cameras_cuda, &cameras[0], sizeof(Camera) * (num_images), cudaMemcpyHostToDevice)); }
 	// malloc memory for important data structure
 	const int length = width * height;
 	// define cost
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&costs_cuda, sizeof(float) * length); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&costs_cuda, sizeof(float) * length)); }
 	// malloc memory for rand states
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&rand_states_cuda, sizeof(curandState) * length); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&rand_states_cuda, sizeof(curandState) * length)); }
 	// malloc for selected_views
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&selected_views_cuda, sizeof(unsigned int) * length); }
-	{ APD_REGION("up.copy"); cudaMemcpy(selected_views_cuda, selected_views_host.ptr<unsigned int>(0), sizeof(unsigned int) * length, cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&selected_views_cuda, sizeof(unsigned int) * length)); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(selected_views_cuda, selected_views_host.ptr<unsigned int>(0), sizeof(unsigned int) * length, cudaMemcpyHostToDevice)); }
 	// view weight
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&view_weight_cuda, sizeof(uchar) * length * MAX_IMAGES); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&view_weight_cuda, sizeof(uchar) * length * MAX_IMAGES)); }
 	// move plane hypotheses to gpu
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&plane_hypotheses_cuda, sizeof(float4) * length); }
-	{ APD_REGION("up.copy"); cudaMemcpy(plane_hypotheses_cuda, plane_hypotheses_host, sizeof(float4) * length, cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&plane_hypotheses_cuda, sizeof(float4) * length)); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(plane_hypotheses_cuda, plane_hypotheses_host, sizeof(float4) * length, cudaMemcpyHostToDevice)); }
 	// malloc memory for fit plane 
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)&fit_plane_hypotheses_cuda, sizeof(float4) * length); }
-	{ APD_REGION("up.memset"); cudaMemset(fit_plane_hypotheses_cuda, 0, sizeof(float4) * length); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)&fit_plane_hypotheses_cuda, sizeof(float4) * length)); }
+	{ APD_REGION("up.memset"); CUDA_SAFE_CALL(cudaMemset(fit_plane_hypotheses_cuda, 0, sizeof(float4) * length)); }
 	// malloc memory for weak info
-	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&weak_info_cuda), length * sizeof(uchar)); }
-	{ APD_REGION("up.copy"); cudaMemcpy(weak_info_cuda, weak_info_host.ptr<uchar>(0), length * sizeof(uchar), cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void **)(&weak_info_cuda), length * sizeof(uchar))); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(weak_info_cuda, weak_info_host.ptr<uchar>(0), length * sizeof(uchar), cudaMemcpyHostToDevice)); }
 	// malloc memory for weak reliable info
-	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&weak_reliable_cuda), length * sizeof(uchar)); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void **)(&weak_reliable_cuda), length * sizeof(uchar))); }
 	// malloc memory for nearest strong points
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&weak_nearest_strong), length * sizeof(short2)); }
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&column_nearest_strong), length * sizeof(signed char)); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)(&weak_nearest_strong), length * sizeof(short2))); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)(&column_nearest_strong), length * sizeof(signed char))); }
 	// move neighbour map to gpu
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&neigbours_map_cuda), length * sizeof(int)); }
-	{ APD_REGION("up.copy"); cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)(&neigbours_map_cuda), length * sizeof(int))); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(neigbours_map_cuda, neighbours_map_host.ptr<int>(0), length * sizeof(int), cudaMemcpyHostToDevice)); }
 	// malloc memory for deformable ncc
-	{ APD_REGION("up.alloc"); cudaMalloc((void **)(&neighbours_cuda), weak_count * NEIGHBOUR_NUM * sizeof(short2)); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void **)(&neighbours_cuda), weak_count * NEIGHBOUR_NUM * sizeof(short2))); }
 	// move param to gpu
-	{ APD_REGION("up.alloc"); cudaMalloc((void**)(&params_cuda), sizeof(PatchMatchParams)); }
-	{ APD_REGION("up.copy"); cudaMemcpy(params_cuda, &params_host, sizeof(PatchMatchParams), cudaMemcpyHostToDevice); }
+	{ APD_REGION("up.alloc"); CUDA_SAFE_CALL(cudaMalloc((void**)(&params_cuda), sizeof(PatchMatchParams))); }
+	{ APD_REGION("up.copy"); CUDA_SAFE_CALL(cudaMemcpy(params_cuda, &params_host, sizeof(PatchMatchParams), cudaMemcpyHostToDevice)); }
 	APD_REGION_END(region_buffers);
 	// =================================================
 #ifdef DEBUG_COST_LINE
-	cudaMalloc((void**)(&weak_ncc_cost_cuda), sizeof(float) * width * height * 61);
+	CUDA_SAFE_CALL(cudaMalloc((void**)(&weak_ncc_cost_cuda), sizeof(float) * width * height * 61));
 #endif // DEBUG_COST_LINE
 }
 
@@ -807,8 +826,8 @@ void APD::SetDataPassHelperInCuda() {
 #ifdef DEBUG_COST_LINE
 	helper_host.weak_ncc_cost_cuda = weak_ncc_cost_cuda;
 #endif // DEBUG_COST_LINE
-	cudaMalloc((void**)(&helper_cuda), sizeof(DataPassHelper));
-	cudaMemcpy(helper_cuda, &helper_host, sizeof(DataPassHelper), cudaMemcpyHostToDevice);
+	CUDA_SAFE_CALL(cudaMalloc((void**)(&helper_cuda), sizeof(DataPassHelper)));
+	CUDA_SAFE_CALL(cudaMemcpy(helper_cuda, &helper_host, sizeof(DataPassHelper), cudaMemcpyHostToDevice));
 }
 
 void Scene::ReleaseImageArrays()

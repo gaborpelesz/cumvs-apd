@@ -2888,7 +2888,7 @@ void APD::RunPatchMatch() {
 			path neighbour_path = problem.result_folder / path("neighbour.bin");
 			WriteBinMat(neighbour_map_path, neighbours_map_host);
 			short2 *neighbours_host = new short2[weak_count * NEIGHBOUR_NUM];
-			cudaMemcpy(neighbours_host, neighbours_cuda, sizeof(short2) * weak_count * NEIGHBOUR_NUM, cudaMemcpyDeviceToHost);
+			CUDA_SAFE_CALL(cudaMemcpy(neighbours_host, neighbours_cuda, sizeof(short2) * weak_count * NEIGHBOUR_NUM, cudaMemcpyDeviceToHost));
 			{
 				ofstream out(neighbour_path, std::ios_base::binary);
 				int neighbour_sample_num = NEIGHBOUR_NUM;
@@ -3010,7 +3010,7 @@ void APD::RunPatchMatch() {
 		{
 			// export for test
 			float *weak_ncc_cost_host = new float[width * height * 61];
-			cudaMemcpy(weak_ncc_cost_host, weak_ncc_cost_cuda, width * height * sizeof(float) * 61, cudaMemcpyDeviceToHost);
+			CUDA_SAFE_CALL(cudaMemcpy(weak_ncc_cost_host, weak_ncc_cost_cuda, width * height * sizeof(float) * 61, cudaMemcpyDeviceToHost));
 			path weak_ncc_cost_path = problem.result_folder / path("weak_ncc_cost.bin");
 			{
 				ofstream out(weak_ncc_cost_path, std::ios_base::binary);
@@ -3027,9 +3027,9 @@ void APD::RunPatchMatch() {
 	}
 	{
 		APD_REGION("patchmatch.readback");
-		cudaMemcpy(plane_hypotheses_host, plane_hypotheses_cuda, sizeof(float4) * width * height, cudaMemcpyDeviceToHost);
-		cudaMemcpy(weak_info_host.ptr<uchar>(0), weak_info_cuda, width * height * sizeof(uchar), cudaMemcpyDeviceToHost);
-		cudaMemcpy(selected_views_host.ptr<unsigned int>(0), selected_views_cuda, width * height * sizeof(unsigned int), cudaMemcpyDeviceToHost);
+		CUDA_SAFE_CALL(cudaMemcpy(plane_hypotheses_host, plane_hypotheses_cuda, sizeof(float4) * width * height, cudaMemcpyDeviceToHost));
+		CUDA_SAFE_CALL(cudaMemcpy(weak_info_host.ptr<uchar>(0), weak_info_cuda, width * height * sizeof(uchar), cudaMemcpyDeviceToHost));
+		CUDA_SAFE_CALL(cudaMemcpy(selected_views_host.ptr<unsigned int>(0), selected_views_cuda, width * height * sizeof(unsigned int), cudaMemcpyDeviceToHost));
 
 		CUDA_SAFE_CALL(cudaDeviceSynchronize());
 	}
