@@ -1,136 +1,146 @@
-# cuda-multi-view-stereo
+# CUMVS(APD)
 
-C++/CUDA library for Multi-View Stereo
+APD-MVS depth estimation inside the CUMVS production pipeline.
 
 ---
 
 ## Description
-cuda-multi-view-stereo (CUMVS) is a C++/CUDA library for Multi-View Stereo. This project currently supports depth map estimation using PatchMatch algorithms.
 
-## Features
+This repository integrates the algorithm of [APD-MVS](https://github.com/whoiszzj/APD-MVS)
+(Wang et al., CVPR 2023; reference implementation by Zhaojie Zeng) into
+[cuda-multi-view-stereo](https://github.com/fixstars/cuda-multi-view-stereo) (CUMVS, Fixstars),
+a C++/CUDA Multi-View Stereo library. APD-MVS runs as an additional PatchMatch backend next to
+CUMVS's Gipuma- and ACMH-style backends, and it is selected with `--apd`.
 
-### Implementation of recent PatchMatch algorithms
-
-This project aims to incorporate the essence of recent PatchMatch algorithms such as [ACMM](https://github.com/GhiXu/ACMM) while simplifying the implementation as much as possible.
-
-### Performance optimization using GPU and CPU
-
-The performance of CUDA kernels for propagation is optimized using shared memory, texture fetching, projective transformation approximations, etc. In addition, the performance of some processes performed on the CPU is optimized using multi-core parallelization and reduced disk access.
-
-<div align="center">
-<img src="https://github.com/fixstars/cuda-multi-view-stereo/wiki/images/runtime.png" width=1024>
-</div>
-
-### Support for debugging and visualization
-
-The debug callback function allows you to check the status of the propagation during execution. In addition, you can instantly check the 3D reconstruction results using OpenCV's Viz module. Please check the [sample code](./samples/app_patch_match_mvs.cpp) for usage.
+The result reconstructs as well as APD-MVS in half the time. The algorithm is APD-MVS's; the
+input handling, view selection and fusion frontend are CUMVS's; the integration and the
+performance work on the APD-MVS kernels and host code are done in this repository.
 
 <div align="center">
-<img src="https://github.com/fixstars/cuda-multi-view-stereo/wiki/images/demo.gif" width=1024><br/>
-Visualization of propagation using debug callback (from left: reference image, depth map, normal map, cost map)
+<img src="docs/images/runtime-apd.png" width=1024>
 </div>
 
 ---
 
 ## Performance
 
+All 13 scenes of the ETH3D High-res multi-view training dataset at native resolution, mean of
+five repeats per scene. Runtime excludes the input converter.
+
+| | APD-MVS | CUMVS(APD) |
+|---|---:|---:|
+| Total runtime (13 scenes) | 83,761 s | **41,917 s** (2.00×) |
+| Speedup per scene | | 1.94× (terrains) to 2.08× (relief_2) |
+| Mean F1-score at 2 cm | 0.866 | 0.867 |
+| Peak device memory | 8.3 GiB | 11.1 GiB |
+| Peak host memory | 41 GiB | 65 GiB |
+
+CUMVS(APD) keeps the maps of every image in host memory and keeps device copies of the
+views between passes, trading memory for fewer transfers. With images capped at 3200 px
+(`--max-image-size=3200`) the 13 scenes take 9,756 s at a mean F1-score of 0.848, with a peak
+of 4.0 GiB device memory.
+
 ### Settings
+
 |Key|Value|
 |---|---|
-|CPU|Intel Core i7-13700K|
-|GPU|NVIDIA GeForce RTX 3080|
-|Maximum image size|3200 pixels for each dimension|
+|CPU|AMD Ryzen 9 9950X3D|
+|GPU|NVIDIA GeForce RTX 5070 (12 GiB), SM clock locked at 2310 MHz|
+|Build|this repository's `Dockerfile` (CUDA 12.8.1, `sm_120`)|
 
-### Results on ETH3D High-res multi-view training dataset [2cm]
+The figures are drawn by `docs/plot_runtime.py` (`uv run docs/plot_runtime.py`).
 
-| method | Mean | courtyard | delivery_area | electro | facade | kicker | meadow | office | pipes | playground | relief | relief_2 | terrace | terrains |
-|--------|------|-----------|---------------|---------|--------|--------|--------|--------|-------|------------|--------|----------|---------|----------|
-| ACMM   | 78.9 | 87.5      | 83.7          | 86.8    | 70.8   | 77.5   | 66.4   | 64.9   | 70.1  | 72.1       | 85.4   | 84.9     | 89.9    | 85.5     |
-| CUMVS  | 81.8 | 86.4      | 86.1          | 86.3    | 69.2   | 86.9   | 76.1   | 75.2   | 73    | 74.6       | 85.8   | 84.2     | 89.8    | 90.2     |
+---
 
-### Runtime (in second) on ETH3D High-res multi-view training dataset
+## Changes against APD-MVS
 
-| SCENE | Total   | courtyard | delivery_area | electro | facade | kicker | meadow | office | pipes | playground | relief | relief_2 | terrace | terrains |
-|-------|---------|-----------|---------------|---------|--------|--------|--------|--------|-------|------------|--------|----------|---------|----------|
-| ACMM  | 12277.7 | 1051.8    | 1014          | 1173.1  | 2471.1 | 908.6  | 337.2  | 595.7  | 233.5 | 1093.3     | 855.6  | 813.4    | 520.2   | 1210.2   |
-| CUMVS | 2140.4  | 174.1     | 189.2         | 190.2   | 382.4  | 154.5  | 49.8   | 95.8   | 42.4  | 152.3      | 208.5  | 185.4    | 103.1   | 212.7    |
+**Integration.** View selection, image loading and fusion are CUMVS's. The depth range
+follows APD-MVS (SfM points inside the camera frustum) rather than CUMVS (all SfM points). The APD-MVS kernels are built with `--use_fast_math --maxrregcount=128`, as
+upstream. Intermediate depth, normal and reliability maps stay in memory instead of on disk.
+
+**Fixes.** `RescaleMatToTargetSize` zero-initializes its output and no longer swaps the row and
+column scales, which left part of the upscaled maps uninitialized. `DepthToWeak` labels a pixel
+unreliable when all of its selected views have zero weight, instead of dividing by zero.
+
+**Performance**, by stage. With a fixed seed most changes leave the point cloud identical; the
+8-bit textures change it without a measurable effect on the F1-score.
+
+- *Input loading:* images are converted once per run and resized once per scale; host buffers
+  are reused; images and depth maps stay on the device across passes; pinned, parallel readback.
+- *Anchor search:* `FindNearestStrongPoint` as a column pass and a row pass; `GenNeighbours`
+  skips repeated probes, keeps its random state and its best anchors in registers;
+  `InitRandomStates` applies tabulated skip-ahead matrices.
+- *Propagation:* unrolled matching-cost windows; no cost evaluation for views of zero weight;
+  cameras in constant memory; 8-bit image textures.
+- *Reliability classification:* the cost sweep of `DepthToWeak` also serves `LocalRefine`.
+
+`APD_SEED=<n>` fixes the random seed for repeatable runs.
+
+---
+
+## Based on CUMVS
+
+CUMVS simplifies recent PatchMatch algorithms such as [ACMM](https://github.com/GhiXu/ACMM) and
+optimizes them for GPU and CPU: shared memory and texture fetches in the propagation kernels,
+multi-core host processing and little disk access. Its own backends remain available. Figures
+from the original CUMVS README:
+
+<div align="center">
+<img src="docs/images/runtime-cumvs.png" width=1024>
+</div>
+
+| method | Mean F1 at 2 cm (ETH3D training, 3200 px) | Runtime (13 scenes) |
+|--------|---:|---:|
+| ACMM   | 78.9 | 12,278 s |
+| CUMVS  | 81.8 | 2,140 s |
 
 ---
 
 ## Requirements
+
 |Package Name|Minimum Requirements|Note|
 |---|---|---|
 |CMake|version >= 3.18||
-|CUDA Toolkit|compute capability >= 6.0|
-|OpenCV|version >= 4.6.0||
-|OpenCV CUDA module|version >= 4.6.0|included in [opencv/opencv_contrib](https://github.com/opencv/opencv_contrib)|
-|OpenCV Viz module|version >= 4.6.0|included in [opencv/opencv_contrib](https://github.com/opencv/opencv_contrib)|
+|CUDA Toolkit|compute capability >= 6.0||
+|OpenCV|version >= 4.6.0|with the CUDA and Viz modules from [opencv_contrib](https://github.com/opencv/opencv_contrib)|
 |VTK|version >= 9.0|needed for OpenCV Viz module|
+|Eigen|version >= 3.4||
+
+The `Dockerfile` pins all of them.
 
 ---
 
 ## How to build
+
 ```bash
-$ git clone https://github.com/fixstars/cuda-multi-view-stereo.git
-$ cd cuda-multi-view-stereo
-$ mkdir build
-$ cd build
-$ cmake .. # specify CUDA architecture if necessary (e.g. -DCMAKE_CUDA_ARCHITECTURES=86)
-$ make
+docker build -t production-apd-mvs .                                   # sm_120 (RTX 50 series)
+docker build --build-arg CUDA_ARCH=86 -t production-apd-mvs:sm86 .     # other GPUs
 ```
 
-### CMake options
-|Option|Description|Default|
-|---|---|---|
-|CMAKE_CUDA_ARCHITECTURES|List of architectures to generate device code for|`52;61;72;75;86`|
+or natively:
+
+```bash
+cmake -B build -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build -j
+```
 
 ## How to run
-### samples
 
-|Command|Description|
-|---|---|
-|`./samples/app_initialize_ETH3D scene-directory [options]`|Input data preparation for ETD3D dataset|
-|`./samples/app_patch_match_mvs input-directory [options]`|Depth map estimation and 3D reconstruction|
-
-Use the `--help` or `-h` option for detailed information.
-
-### Example of running CUMVS on ETH3D High-res multi-view data
-
-Here we will use the "pipes" scene as an example.
-Download `pipes_dslr_undistorted.7z` from [ETH3D datasets](https://www.eth3d.net/datasets) and unzip it.
-
-Create input data using `app_initialize_ETH3D`.
+Prepare the input of an ETH3D scene, then reconstruct it with APD-MVS:
 
 ```bash
-./samples/app_initialize_ETH3D /path_to_eth3d/pipes_dslr_undistorted/pipes --output-directory=inputs/pipes
+build/samples/app_initialize_ETH3D /path_to_eth3d/pipes_dslr_undistorted/pipes --output-directory=inputs/pipes
+build/samples/app_patch_match_mvs inputs/pipes --apd --max-image-size=8192   # native resolution
 ```
 
-Test `app_patch_match_mvs`.
-The default image size is large and time consuming, so we recommend trying a smaller size first.
-The option `-d` specifies debug display.
-
-```bash
-./samples/app_patch_match_mvs inputs/pipes --max-image-size=800 -d
-```
-
-If there are no problems, run the application with your preferred options.
-After execution, a point cloud file `output/point_cloud_dense.ply` will be generated.
+The point cloud is written to `output/point_cloud_dense.ply`. APD-MVS's schedule is fixed, so
+`--method`, `--pm-iterations`, `--gc-iterations` and `--multi-scale` are rejected together with
+`--apd`. Without `--apd` the program behaves as the original CUMVS. Use `--help` for all options.
 
 ---
 
-## Future work
-- Improving depth estimation accuracy using plane prior and adaptive patch deformation
-- Speeding up [ETH3D Multi-View Evaluation Program](https://github.com/ETH3D/multi-view-evaluation) and incorporate it into this project
-- Implementing processes after mesh reconstruction
+## Credits and license
 
----
-
-## Author
-The "adaskit Team"
-
-The adaskit is an open-source project created by [Fixstars Corporation](https://www.fixstars.com/) and its subsidiary companies including [Fixstars Autonomous Technologies](https://at.fixstars.com/), aimed at contributing to the ADAS industry by developing high-performance implementations for algorithms with high computational cost.
-
----
-
-## License
-Apache License 2.0
+- CUMVS: the "adaskit Team", [Fixstars Corporation](https://www.fixstars.com/). Apache License 2.0.
+- APD-MVS: Zhaojie Zeng. MIT License, see `modules/cuda_multi_view_stereo/src/apd/LICENSE`.
+- Integration and optimization of APD-MVS in CUMVS: part of an MSc thesis at ELTE (2026).
