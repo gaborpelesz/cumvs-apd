@@ -143,7 +143,7 @@ The point cloud is written to `output/point_cloud_dense.ply`. APD-MVS's schedule
 
 - CUMVS: the "adaskit Team", [Fixstars Corporation](https://www.fixstars.com/). Apache License 2.0.
 - APD-MVS: Zhaojie Zeng. MIT License, see `modules/cuda_multi_view_stereo/src/apd/LICENSE`.
-- Integration and optimization of APD-MVS in CUMVS: part of an MSc thesis at ELTE (2026).
+- Integration and optimization of APD-MVS in CUMVS: part of an MSc thesis at Eötvös Loránd University, Faculty of Informatics, and Aalto University, School of Electrical Engineering (2026).
 
 ## License
 
