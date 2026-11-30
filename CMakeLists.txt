@@ -1,3 +1,5 @@
+# Derived from CUMVS (Copyright 2025 Fixstars Corporation, Apache-2.0).
+# Modified 2026 by Gabor Pelesz for CUMVS-APD; see the git history.
 cmake_minimum_required(VERSION 3.18)
 
 project(CudaMultiViewStereo)

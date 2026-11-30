@@ -1,8 +1,8 @@
 # Build environment for cuda-multi-view-stereo.
 #
-#   docker build -t production-apd-mvs .
-#   docker build --build-arg CUDA_ARCH=86 -t production-apd-mvs:sm86 .
-#   docker run --rm --gpus all -v /data:/data production-apd-mvs \
+#   docker build -t cumvs-apd .
+#   docker build --build-arg CUDA_ARCH=86 -t cumvs-apd:sm86 .
+#   docker run --rm --gpus all -v /data:/data cumvs-apd \
 #       app_patch_match_mvs /data/inputs/pipes --output-directory=/data/out
 #
 # Every downloaded dependency is pinned: the CUDA base image by digest, the

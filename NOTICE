@@ -1,0 +1,11 @@
+CUMVS-APD
+Copyright 2026 Gabor Pelesz
+
+This product is a derivative of two works:
+
+- CUMVS (cuda-multi-view-stereo), Copyright 2025 Fixstars Corporation,
+  https://github.com/fixstars/cuda-multi-view-stereo, licensed under the
+  Apache License, Version 2.0 (see LICENSE).
+- APD-MVS, Copyright (c) 2023 Zhaojie Zeng,
+  https://github.com/whoiszzj/APD-MVS, licensed under the MIT License (see
+  modules/cuda_multi_view_stereo/src/apd/LICENSE).

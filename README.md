@@ -113,8 +113,8 @@ The `Dockerfile` pins all of them.
 ## How to build
 
 ```bash
-docker build -t production-apd-mvs .                                   # sm_120 (RTX 50 series)
-docker build --build-arg CUDA_ARCH=86 -t production-apd-mvs:sm86 .     # other GPUs
+docker build -t cumvs-apd .                                   # sm_120 (RTX 50 series)
+docker build --build-arg CUDA_ARCH=86 -t cumvs-apd:sm86 .     # other GPUs
 ```
 
 or natively:
@@ -144,3 +144,10 @@ The point cloud is written to `output/point_cloud_dense.ply`. APD-MVS's schedule
 - CUMVS: the "adaskit Team", [Fixstars Corporation](https://www.fixstars.com/). Apache License 2.0.
 - APD-MVS: Zhaojie Zeng. MIT License, see `modules/cuda_multi_view_stereo/src/apd/LICENSE`.
 - Integration and optimization of APD-MVS in CUMVS: part of an MSc thesis at ELTE (2026).
+
+## License
+
+Apache License 2.0 (see `LICENSE` and `NOTICE`). The code derived from CUMVS
+(Fixstars Corporation) is Apache-2.0. The APD-MVS code under
+`modules/cuda_multi_view_stereo/src/apd/` keeps its MIT license
+(`modules/cuda_multi_view_stereo/src/apd/LICENSE`).
