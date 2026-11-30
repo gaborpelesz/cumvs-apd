@@ -1,4 +1,4 @@
-// Origin: APD-MVS, Zeng et al., "Adaptive Patch Deformation for Textureless-Resilient
+// Origin: APD-MVS, Wang et al., "Adaptive Patch Deformation for Textureless-Resilient
 // Multi-View Stereo" (CVPR 2023), https://github.com/whoiszzj/APD-MVS. MIT License,
 // Copyright (c) 2023 Zhaojie Zeng; see LICENSE in this directory. Imported at commit
 // b105b0b of https://github.com/gaborpelesz/APD-MVS (upstream 95be7c9); every change

@@ -33,7 +33,7 @@ enum PatchMatchMethod
 {
 	GIPUMA_FAST, //!< Gipuma, fast settings
 	ACMH,        //!< Adaptive Checkerboard sampling and Multi-Hypothesis joint view selection
-	APD_MVS,     //!< APD-MVS's depth estimation and fusion (Zeng et al., CVPR 2023). Its schedule is
+	APD_MVS,     //!< APD-MVS's depth estimation and fusion (Wang et al., CVPR 2023). Its schedule is
 	             //!< fixed: pmIters, gcIters and multiScale do not apply. All images must have the
 	             //!< same size and every source view must also be a reference view.
 };
